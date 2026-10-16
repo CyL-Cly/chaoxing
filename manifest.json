@@ -4,6 +4,7 @@
   "name": "__MSG_extName__",
   "version": "1.2.1",
   "description": "__MSG_extDescription__",
+  "permissions": ["tabs"],
   "host_permissions": [
     "https://*.chaoxing.com/*",
     "https://ssl.dagongren.tech/event"

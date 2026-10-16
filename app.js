@@ -209,7 +209,32 @@ function setupAgreement() {
 // 所有请求统一用 credentials:"include"：在 host_permissions 授权下，
 // 浏览器会自动携带该域的完整 cookie（含 HttpOnly），无需也不应手动注入
 // Cookie 头（Cookie 是 Forbidden Header，会被浏览器过滤）。
+// 跨站 fetch 收不到默认 SameSite=Lax 的 Set-Cookie（不是顶级导航）。
+// 登录跳转 / 聚合页仍被判未登录时，让后台开一个临时标签做顶级导航把 cookie 种上再关掉。
 const REFERER_INTERACTION = "https://mooc2-ans.chaoxing.com/visit/interaction";
+
+let warmInflight = null;
+
+function warmChaoxing(url) {
+  const href = chaoxingHttpsUrl(url);
+  if (!href) return Promise.resolve(false);
+  // 进行中的任意一次顶级导航都复用：作业和考试会同时失败，cookie 是按站点种的，不必各开一个标签。
+  if (warmInflight) return warmInflight;
+  log("↻ 顶级导航补 cookie", href);
+  warmInflight = (async () => {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: "warmChaoxing", url: href });
+      if (!res || !res.ok) log("↻ 顶级导航未完成:", (res && res.error) || "无响应");
+      return !!(res && res.ok);
+    } catch (e) {
+      log("↻ 顶级导航失败:", e.message);
+      return false;
+    } finally {
+      warmInflight = null;
+    }
+  })();
+  return warmInflight;
+}
 
 async function cxFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
@@ -529,11 +554,7 @@ async function cxLogin({ phone, password }) {
     if (safe) next = safe;
     else log("↻ 登录跳转不是学习通域名，改为打开首页");
   }
-  try {
-    await fetch(next, { credentials: "include", redirect: "follow" });
-  } catch (e) {
-    log("↻ 登录后跳转失败（可忽略）:", e.message);
-  }
+  await warmChaoxing(next);
   log("✓ 学习通登录成功");
   return true;
 }
@@ -602,6 +623,10 @@ async function fetchStuWork() {
   let { text, ok } = await load();
   if (!ok) {
     await ensureLoggedIn();
+    ({ text, ok } = await load());
+  }
+  if (!ok) {
+    await warmChaoxing("https://mooc1-api.chaoxing.com/work/stu-work");
     ({ text, ok } = await load());
   }
   if (!ok) throw new NeedLoginError("登录后仍无法读取作业，可点「打开学习通登录页」完成验证后再刷新。");
@@ -699,6 +724,10 @@ async function fetchExams() {
   let { text, ok } = await load();
   if (!ok) {
     await ensureLoggedIn();
+    ({ text, ok } = await load());
+  }
+  if (!ok) {
+    await warmChaoxing("https://mooc1-api.chaoxing.com/exam-ans/exam/phone/examcode");
     ({ text, ok } = await load());
   }
   if (!ok) {

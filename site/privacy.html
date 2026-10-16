@@ -222,6 +222,7 @@
 
         <h3>本机保存的登录凭据与课程缓存</h3>
         <p>你可以只复用浏览器里已有的学习通登录态，不必在扩展里输入密码。若选择在扩展内登录并勾选「记住并自动登录」，手机号和密码用 AES-GCM 加密写入本机 IndexedDB，密钥标记为不可导出。这只能避免明文落盘，不能防止同源脚本解密——扩展没有第二把用户密钥。凭据只用于向 <code>passport2.chaoxing.com/fanyalogin</code> 提交，不会进入统计通道。不勾选则不保存。旧版曾把明文写在 <code>localStorage</code>，当前版本读取后会立刻删除该明文键。</p>
+        <p>登录跳转下发的 cookie 若因跨站限制没被浏览器保存，扩展会用 <code>tabs</code> 权限临时打开一个学习通页面（后台标签，加载后立即关闭）来完成同一次跳转。不读取该页面内容，也不把页面发给作者服务器。</p>
         <p>作业 / 考试标题、课程名、截止时间和打开用的链接会缓存在本机扩展页 <code>localStorage</code>，方便下次秒开；这些缓存不上传到作者服务器。</p>
 
         <h3>联系方式</h3>
@@ -234,7 +235,7 @@
         <a href="https://www.cnblogs.com/mianfeijiaocheng/p/23100258" target="_blank" rel="noopener">扩展介绍</a>
         <a href="privacy.html">隐私政策</a>
       </div>
-      <div>学习通作业聚合 · v1.2.1 · 仅供学习辅助使用</div>
+      <div>学习通作业聚合 · v1.2.2 · 仅供学习辅助使用</div>
       <div style="margin-top:6px;">本站点非学习通官方，与超星集团无关。</div>
     </footer>
   </div>
