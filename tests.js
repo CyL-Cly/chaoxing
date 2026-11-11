@@ -6,7 +6,7 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { parseQuery, parseRemainMs, formatRemain, formatAgo } = require("./app.util.js");
+const { parseQuery, parseRemainMs, formatRemain, formatAgo, isTaskExpired, taskTypeLabel } = require("./app.util.js");
 
 test("parseQuery 基本解析与编码值", () => {
   assert.deepEqual(parseQuery("a=1&b=2"), { a: "1", b: "2" });
@@ -42,6 +42,37 @@ test("formatRemain 紧凑文案", () => {
   assert.equal(formatRemain(3 * 86400000 + 2 * 3600000), "剩3天2小时");
   assert.equal(formatRemain(5 * 60000), "剩5分");
   assert.equal(formatRemain(30 * 1000), "不足1分钟");
+});
+
+test("isTaskExpired 灰图过期、蓝图/无后缀有效，缺 logo 按 status 判", () => {
+  assert.equal(isTaskExpired("https://x/active_type_2_gray.png?v=7", 1), true);
+  assert.equal(isTaskExpired("https://x/active_type_2_blue.png?v=7", 2), false);
+  assert.equal(isTaskExpired("https://x/active_type_42_gray.png?v=1", 1), true);
+  assert.equal(isTaskExpired("https://x/active_type_35.png?v=7", 1), false);
+  assert.equal(isTaskExpired("", 2), true);
+  assert.equal(isTaskExpired("", 1), false);
+  assert.equal(isTaskExpired(null, 0), false);
+});
+
+test("taskTypeLabel 各类型名称与 35 分组/个人区分", () => {
+  assert.equal(taskTypeLabel(2), "签到");
+  assert.equal(taskTypeLabel("74"), "签退");
+  assert.equal(taskTypeLabel(4), "抢答");
+  assert.equal(taskTypeLabel(5), "主题讨论");
+  assert.equal(taskTypeLabel(50), "主题讨论");
+  assert.equal(taskTypeLabel(11), "选人");
+  assert.equal(taskTypeLabel(14), "问卷");
+  assert.equal(taskTypeLabel(23), "评分");
+  assert.equal(taskTypeLabel(42), "随堂练习");
+  assert.equal(taskTypeLabel(43), "投票");
+  assert.equal(taskTypeLabel(68), "互动练习");
+  assert.equal(taskTypeLabel(82), "分组讨论");
+  assert.equal(taskTypeLabel(35, { isnorm: 1, isSpecialPersonalTask: 0 }), "分组任务");
+  assert.equal(taskTypeLabel(35, { isnorm: 1, isSpecialPersonalTask: 1 }), "个人任务");
+  assert.equal(taskTypeLabel(35, { isnorm: 0 }), "个人任务");
+  assert.equal(taskTypeLabel(35), "个人任务");
+  assert.equal(taskTypeLabel(99), "活动");
+  assert.equal(taskTypeLabel(undefined), "活动");
 });
 
 test("formatAgo 相对时间文案", () => {

@@ -56,7 +56,44 @@ function formatAgo(ms) {
   return Math.floor(min / 60) + " 小时前";
 }
 
+// 课堂活动是否已结束。彩图 = 有效；灰图 = 过期；logo 缺失时按 status 判（2 = 已结束，其余视为有效）。
+// 活动列表接口的 logo 规则通用：active_type_N_blue.png / active_type_N.png = 有效，active_type_N_gray.png = 过期。
+function isTaskExpired(logo, status) {
+  const file = String(logo || "");
+  if (file.includes("_gray.png")) return true;
+  if (file.includes("_blue.png")) return false;
+  return Number(status) === 2;
+}
+
+// 课堂活动类型标签（与 stuActiveList 页 aria-label 同源）。
+// 2 签到 / 74 签退 / 4 抢答 / 5+50 主题讨论 / 11 选人 / 14 问卷 / 23 评分 /
+// 35 分组任务·个人任务 / 42 随堂练习 / 43 投票 / 68 互动练习 / 82 分组讨论。
+const TASK_TYPE_LABELS = {
+  2: "签到",
+  74: "签退",
+  4: "抢答",
+  5: "主题讨论",
+  50: "主题讨论",
+  11: "选人",
+  14: "问卷",
+  23: "评分",
+  42: "随堂练习",
+  43: "投票",
+  68: "互动练习",
+  82: "分组讨论"
+};
+
+// 35 的分组/个人形态由 item 字段区分：isnorm=1 且非个人任务 = 分组任务，其余 = 个人任务。
+function taskTypeLabel(activeType, item) {
+  const t = Number(activeType);
+  if (t === 35) {
+    const grouped = item && Number(item.isnorm) === 1 && Number(item.isSpecialPersonalTask) === 0;
+    return grouped ? "分组任务" : "个人任务";
+  }
+  return TASK_TYPE_LABELS[t] || "活动";
+}
+
 // 扩展页按经典脚本引入时挂全局；Node 测试走 CommonJS 导出
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { parseQuery, parseRemainMs, formatRemain, formatAgo };
+  module.exports = { parseQuery, parseRemainMs, formatRemain, formatAgo, isTaskExpired, taskTypeLabel };
 }

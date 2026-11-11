@@ -2,9 +2,11 @@
   "manifest_version": 3,
   "default_locale": "zh_CN",
   "name": "__MSG_extName__",
-  "version": "1.2.1",
+  "version": "1.2.4",
   "description": "__MSG_extDescription__",
-  "permissions": ["tabs"],
+  "permissions": [
+    "tabs"
+  ],
   "host_permissions": [
     "https://*.chaoxing.com/*",
     "https://ssl.dagongren.tech/event"

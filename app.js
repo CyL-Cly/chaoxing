@@ -165,7 +165,12 @@ function track(event, fields = {}) {
     if (!version) return;
     const body = { event, version };
     if (event === "feature_used" && fields.feature) body.feature = fields.feature;
-    if (event === "error" && fields.error) body.error = fields.error;
+    if (event === "error" && fields.error) {
+      body.error = fields.error;
+      // 短码之外附上用户可见的错误原文，便于遥测页区分同一类失败。截断与去空白由服务端兜底。
+      const detail = String(fields.detail || "").trim().slice(0, 120);
+      if (detail) body.detail = detail;
+    }
     fetch(TELEMETRY_URL, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -212,13 +217,14 @@ function setupAgreement() {
 // 跨站 fetch 收不到默认 SameSite=Lax 的 Set-Cookie（不是顶级导航）。
 // 登录跳转 / 聚合页仍被判未登录时，让后台开一个临时标签做顶级导航把 cookie 种上再关掉。
 const REFERER_INTERACTION = "https://mooc2-ans.chaoxing.com/visit/interaction";
+const SIGNIN_PAGE = "https://mobilelearn.chaoxing.com/page/active/stuActiveList";
 
 let warmInflight = null;
 
 function warmChaoxing(url) {
   const href = chaoxingHttpsUrl(url);
   if (!href) return Promise.resolve(false);
-  // 进行中的任意一次顶级导航都复用：作业和考试会同时失败，cookie 是按站点种的，不必各开一个标签。
+  // 进行中的任意一次顶级导航都复用：作业/考试/签到会同时失败，cookie 是按站点种的，不必各开一个标签。
   if (warmInflight) return warmInflight;
   log("↻ 顶级导航补 cookie", href);
   warmInflight = (async () => {
@@ -577,7 +583,7 @@ async function ensureLoggedIn() {
         autoLoginOk = true;
       } catch (e) {
         log("✗ 自动登录失败:", e.message);
-        track("error", { error: "login_failed" });
+        track("error", { error: "login_failed", detail: e.message });
         throw new NeedLoginError(e.message);
       }
     } finally {
@@ -601,7 +607,7 @@ async function handleLoginFailure(err, { silent, loaded, treatAsForce, label }) 
       }
     } else {
       await showLoginCard(err.message);
-      track("error", { error: "need_login" });
+      track("error", { error: "need_login", detail: err.message });
     }
     return true;
   }
@@ -919,7 +925,8 @@ async function getDesktopWorkMap(courseId, clazzId) {
   return map;
 }
 
-async function fetchCourseNames() {
+// 课程目录：名称映射 + 逐课扫描用的 courseId/clazzId 列表。失败时两者皆空，不抛错。
+async function fetchCourseCatalog() {
   try {
     const { text: html, ok } = await fetchWithFallback(
       "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata",
@@ -934,9 +941,10 @@ async function fetchCourseNames() {
       t => !(/course-list|courseName|课程/.test(t)),
       "课程列表 courselistdata"
     );
-    if (!ok) return {};
+    if (!ok) return { names: {}, courses: [] };
     const doc = new DOMParser().parseFromString(html, "text/html");
     const map = {};
+    const courses = [];
     for (const card of $$(".course", doc)) {
       const idEl = $(".courseId", card);
       const clazzEl = $(".clazzId", card);
@@ -944,12 +952,213 @@ async function fetchCourseNames() {
       const courseId = idEl && idEl.value;
       const clazzId = clazzEl && clazzEl.value;
       const name = nameEl && nameEl.textContent.trim();
-      if (courseId && clazzId && name) map[`${courseId}_${clazzId}`] = name;
+      if (!courseId || !clazzId) continue;
+      courses.push({ courseId, clazzId });
+      if (name) map[`${courseId}_${clazzId}`] = name;
     }
-    return map;
+    return { names: map, courses };
   } catch (e) {
     log("课程名获取异常:", e.message);
-    return {};
+    return { names: {}, courses: [] };
+  }
+}
+
+// 课程名映射（作业/考试展示用）。失败或未登录时为空对象，不抛错。
+async function fetchCourseNames() {
+  const { names } = await fetchCourseCatalog();
+  return names;
+}
+
+// ============ 任务（课堂活动，逐科目） ============
+
+// 活动列表页自己用的接口。stuActiveList 只是壳，列表不在 HTML 里。
+// activeType 含义与过期判断见 app.util.js（TASK_TYPE_LABELS / isTaskExpired）。
+// 19 作业 / 45 通知 / 17 直播 / 文档教案等资源型活动不属于待办任务，不进本页签。
+const TASK_FID = "405";
+const TASK_LIST_URL = "https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist";
+const TASK_DISCUSS_INFO_URL = "https://mobilelearn.chaoxing.com/v2/apis/discuss/getTopicDiscussInfo";
+const TASK_TYPES = new Set([2, 74, 4, 5, 50, 11, 14, 23, 35, 42, 43, 68, 82]);
+
+// 本课活动列表页（组头「打开本课活动」与 35 等复杂类型的回退地址共用）。
+function courseActiveListUrl(courseId, clazzId) {
+  return cxUrl("https://mobilelearn.chaoxing.com/page/active/stuActiveList", {
+    courseid: courseId, clazzid: clazzId, fid: TASK_FID, ut: "s"
+  });
+}
+
+// 各类型详情页地址，与 stuActiveList 的 activeClick 分支一致。
+// 5 主题讨论详情需一次接口取 topicV3Url，点击时动态解析（见 openDiscussTask）；
+// 35 分组任务跳转依赖发放时字段组合，退回本课活动列表。
+function taskDetailUrl(activeType, it, courseId, clazzId) {
+  const q = { courseId, classId: clazzId, activeId: String(it.id), fid: TASK_FID, timetable: "0" };
+  switch (Number(activeType)) {
+    case 2: case 74:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/sign/signIn", q);
+    case 4:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/answer/stuAnswer", q);
+    case 11:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/selectperson/stuSelectPerson", q);
+    case 14:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/quiz/stu/answerQuestion", q);
+    case 23:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/score/stuScoreAnswer",
+        Object.assign({ userStatus: String(it.userStatus == null ? "" : it.userStatus) }, q));
+    case 42:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/quiz/stu/answerQuestion2", q);
+    case 43:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/qvote/stu/answerQvote", q);
+    case 50:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/topicDiscuss/student/stu_reply_discuss",
+        Object.assign({ cpi: "", showOnScreenShare: "true" }, q));
+    case 68:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/interactivepractice/stu/answerQu", q);
+    case 82:
+      return cxUrl("https://mobilelearn.chaoxing.com/page/groupDiscuss/student/detail.html", q);
+    default:
+      return "";
+  }
+}
+
+function parseActiveTasks(data, courseId, clazzId) {
+  const list = data && data.data && Array.isArray(data.data.activeList) ? data.data.activeList : [];
+  const items = [];
+  for (const it of list) {
+    const t = Number(it.activeType != null ? it.activeType : it.type);
+    if (!TASK_TYPES.has(t)) continue;
+    const id = it.id != null ? String(it.id) : "";
+    if (!id) continue;
+    const expired = isTaskExpired(it.logo, it.status);
+    const end = typeof it.endTime === "number" ? it.endTime : null;
+    const label = taskTypeLabel(t, it);
+    const openKind = t === 5 ? "discuss" : t === 35 ? "course" : "url";
+    items.push({
+      courseId,
+      clazzId,
+      taskId: id,
+      activeType: t,
+      typeLabel: label,
+      title: (it.nameOne || "").trim() || label,
+      status: expired ? "已结束" : "进行中",
+      expired,
+      deadline: !expired && end ? end : null,
+      remainMs: !expired && end ? end - Date.now() : null,
+      logo: String(it.logo || ""),
+      openKind,
+      rawUrl: openKind === "url" ? taskDetailUrl(t, it, courseId, clazzId) : courseActiveListUrl(courseId, clazzId)
+    });
+  }
+  return items;
+}
+
+async function fetchTasksForCourse(courseId, clazzId) {
+  const url = cxUrl(TASK_LIST_URL, {
+    fid: TASK_FID,
+    courseId,
+    classId: clazzId,
+    showNotStartedActive: "0"
+  });
+  const load = () => fetchWithFallback(
+    url,
+    {
+      headers: {
+        accept: "application/json, text/plain, */*",
+        "x-requested-with": "XMLHttpRequest"
+      },
+      referrer: SIGNIN_PAGE
+    },
+    t => {
+      try {
+        const data = JSON.parse(t);
+        return !(data && data.result === 1 && data.data && Array.isArray(data.data.activeList));
+      } catch (e) {
+        return true;
+      }
+    },
+    "任务列表 activelist " + courseId
+  );
+  const { text, ok, status } = await load();
+  if (!ok) {
+    const err = new Error("任务列表 status=" + status);
+    if (status === 401 || status === 403 || /passport|登录/.test(text.slice(0, 400))) {
+      throw new NeedLoginError("登录后仍无法读取任务，可点「打开学习通登录页」完成验证后再刷新。");
+    }
+    throw err;
+  }
+  return parseActiveTasks(JSON.parse(text), courseId, clazzId);
+}
+
+// 逐课串行。单科失败记日志并跳过，不拖垮整批；全部失败才抛。
+async function buildAllTasks(courses) {
+  const items = [];
+  let failed = 0;
+  let loginErr = null;
+  let warmed = false;
+  for (const c of courses) {
+    try {
+      let list;
+      try {
+        list = await fetchTasksForCourse(c.courseId, c.clazzId);
+      } catch (e) {
+        if (!warmed && isNeedLogin(e)) {
+          warmed = true;
+          await warmChaoxing(SIGNIN_PAGE);
+          list = await fetchTasksForCourse(c.courseId, c.clazzId);
+        } else {
+          throw e;
+        }
+      }
+      items.push(...list);
+      log("课程", c.courseId, "任务", list.length, "个（有效", list.filter(t => !t.expired).length, "）");
+    } catch (e) {
+      failed++;
+      if (isNeedLogin(e)) loginErr = e;
+      log("课程", c.courseId, "任务获取失败:", e.message);
+    }
+  }
+  if (!items.length && failed === courses.length && courses.length) {
+    throw loginErr || new Error("全部课程的任务列表都获取失败");
+  }
+  return items;
+}
+
+// 主题讨论（activeType=5）详情地址不在列表数据里，先取 topicV3Url 再跳；
+// 解析失败退回本课活动列表，不打断使用。
+async function openDiscussTask(item) {
+  try {
+    const { text, ok } = await fetchWithFallback(
+      cxUrl(TASK_DISCUSS_INFO_URL, { activeId: item.taskId }),
+      {
+        headers: {
+          accept: "application/json, text/plain, */*",
+          "x-requested-with": "XMLHttpRequest"
+        },
+        referrer: SIGNIN_PAGE
+      },
+      t => {
+        try {
+          const data = JSON.parse(t);
+          return !(data && data.result === 1 && data.data);
+        } catch (e) {
+          return true;
+        }
+      },
+      "讨论详情 discussinfo " + item.taskId
+    );
+    if (!ok) throw new Error("讨论详情获取失败");
+    const d = JSON.parse(text).data;
+    const url = (d.topicV3Url && chaoxingHttpsUrl(d.topicV3Url))
+      || (d.uuid && chaoxingHttpsUrl((d.groupwebDomain || "https://groupweb.chaoxing.com")
+        + "/course/topicDiscuss/info?uuid=" + encodeURIComponent(d.uuid)
+        + "&activeId=" + (d.activeId != null ? d.activeId : item.taskId)
+        + "&startTime=" + (d.startTime != null ? d.startTime : "")
+        + "&timeLong=" + (d.timeLong != null ? d.timeLong : "")
+        + "&activeStatus=" + (d.activeStatus != null ? d.activeStatus : "")
+        + "&courseId=" + item.courseId));
+    if (!url) throw new Error("讨论详情无跳转地址");
+    openTab(url);
+  } catch (e) {
+    log("✗ 主题讨论打开失败，退回本课活动列表:", e.message);
+    openTab(item.rawUrl);
   }
 }
 
@@ -962,10 +1171,16 @@ const HIDDEN_KEY = "chaoxing.hiddenItems.v2";
 const HIDDEN_LEGACY_V1_KEY = "chaoxing.hiddenItems.v1";
 const HIDDEN_LEGACY_WORK_KEY = "chaoxing.hiddenWorks.v1";
 
-const KINDS = ["work", "exam"];
+const KINDS = ["work", "exam", "task"];
+
+function itemKindId(item, kind) {
+  if (kind === "exam") return item.examId;
+  if (kind === "task") return item.taskId;
+  return item.workId;
+}
 
 function itemHideKey(item, kind) {
-  const id = kind === "exam" ? item.examId : item.workId;
+  const id = itemKindId(item, kind);
   if (!id) return "";
   return `${item.courseId || ""}_${item.clazzId || ""}_${id}`;
 }
@@ -981,7 +1196,7 @@ function toIdSet(arr) {
 // 隐藏集合：唯一状态真源，内部用 Set 维护被隐藏的 id（判存 O(1)），变更即落盘。
 // 读写均包 try/catch：解析失败或存储不可用时降级为内存态，不阻塞列表渲染。
 const hiddenStore = (() => {
-  const state = { work: new Set(), exam: new Set() };
+  const state = { work: new Set(), exam: new Set(), task: new Set() };
 
   try {
     const raw = localStorage.getItem(HIDDEN_KEY);
@@ -1033,14 +1248,14 @@ const hiddenStore = (() => {
   }
 
   function summary() {
-    return "当前已隐藏 作业" + state.work.size + "个 / 考试" + state.exam.size + "个";
+    return "当前已隐藏 作业" + state.work.size + "个 / 考试" + state.exam.size + "个 / 任务" + state.task.size + "个";
   }
 
   function match(kind, item) {
     const set = state[kind];
     if (!set) return false;
     const composite = itemHideKey(item, kind);
-    const bare = kind === "exam" ? item.examId : item.workId;
+    const bare = itemKindId(item, kind);
     return !!(composite && set.has(composite)) || !!(bare && set.has(bare));
   }
 
@@ -1062,7 +1277,7 @@ const hiddenStore = (() => {
       const set = state[kind];
       if (!set) return false;
       const composite = itemHideKey(item, kind);
-      const bare = kind === "exam" ? item.examId : item.workId;
+      const bare = itemKindId(item, kind);
       let changed = false;
       if (composite && set.delete(composite)) changed = true;
       if (bare && set.delete(bare)) changed = true;
@@ -1081,7 +1296,7 @@ const hiddenStore = (() => {
       const bareSet = new Set(bares);
       let n = 0;
       for (const it of items) {
-        const bare = kind === "exam" ? it.examId : it.workId;
+        const bare = itemKindId(it, kind);
         if (!bare || !bareSet.has(bare)) continue;
         const composite = itemHideKey(it, kind);
         if (!composite) continue;
@@ -1165,7 +1380,7 @@ function showContextMenu(x, y, items) {
 
 function statusClass(status) {
   const s = status || "";
-  if (/未提交|未交|待完成/.test(s)) return "pending";
+  if (/未提交|未交|待完成|进行中/.test(s)) return "pending";
   if (/待互评|互评/.test(s)) return "review";
   return "done";
 }
@@ -1328,6 +1543,10 @@ function updateNavBadges() {
     : 0;
   setNavBadge("badgeWork", workCount, false, "可提交未完成作业 " + workCount);
   setNavBadge("badgeExam", examCount, false, "可提交未完成考试 " + examCount);
+  const taskCount = PIPELINES.task.loaded
+    ? PIPELINES.task.items.filter(t => !hiddenStore.has("task", t) && isActionableItem(t)).length
+    : 0;
+  setNavBadge("badgeTask", taskCount, false, "进行中任务 " + taskCount);
   const hiddenTotal = hiddenStore.size();
   setNavBadge("badgeHidden", hiddenTotal, true, "已隐藏 " + hiddenTotal);
 }
@@ -1351,7 +1570,7 @@ function addHiddenControls(item, kind, { children, isHiddenView, idKey }) {
     showContextMenu(ev.clientX, ev.clientY, [
       isHiddenView
         ? { text: "取消隐藏", onClick: () => { if (hiddenStore.restore(kind, item)) render(); } }
-        : { text: kind === "work" ? "隐藏作业" : "隐藏考试", onClick: () => { if (hiddenStore.hide(kind, item)) render(); } }
+        : { text: kind === "work" ? "隐藏作业" : kind === "task" ? "隐藏任务" : "隐藏考试", onClick: () => { if (hiddenStore.hide(kind, item)) render(); } }
     ]);
   });
   if (isHiddenView) {
@@ -1403,6 +1622,46 @@ function buildWorkList(items, courseNameMap, showCourse, opts = {}) {
     ul.appendChild(li);
   }
   return ul;
+}
+
+// 课堂任务列表（签到/随堂练习/主题讨论等）。点击打开对应详情页；过期项仍可打开查看。
+function buildTaskList(items, courseNameMap, showCourse, opts = {}) {
+  const isHiddenView = opts.context === "hidden";
+  const ul = el("ul", { class: "work-list" });
+  for (const t of items) {
+    const children = buildItemChildren(t, courseNameMap, showCourse, {
+      text: t.typeLabel,
+      style: t.expired ? "" : "color:#27ae60",
+      title: "打开" + t.typeLabel
+    });
+    const li = addHiddenControls(t, "task", { children, isHiddenView, idKey: "taskId" });
+    li.addEventListener("click", async () => {
+      if (t.openKind === "discuss") await openDiscussTask(t);
+      else openTab(t.rawUrl);
+      track("feature_used", { feature: "open_task" });
+    });
+    ul.appendChild(li);
+  }
+  return ul;
+}
+
+function appendTaskBody(container, list, courseNameMap, mode, opts = {}) {
+  appendGroupedList(container, list, courseNameMap, mode, opts, {
+    courseSource: () => "",
+    countText: g => `${g.list.length} 项`,
+    openLinkText: "打开本课活动",
+    onOpenCourse: (courseId, clazzId) => openTab(courseActiveListUrl(courseId, clazzId)),
+    buildList: (items, showCourse) => buildTaskList(items, courseNameMap, showCourse, opts),
+    bodyLabel: "任务"
+  });
+}
+
+function renderTasks(tasks, onlyPending, onlySubmittable, courseNameMap = {}, mode = "deadline-asc", opts = {}) {
+  return renderList({
+    kind: "task", kindLabel: "任务", items: tasks,
+    onlyPending, onlySubmittable, courseNameMap, mode, opts,
+    appendBody: (content, list) => appendTaskBody(content, list, courseNameMap, mode, opts)
+  });
 }
 
 // 渲染列表公共主体（作业/考试同构）：隐藏/未完成/可提交过滤、查询与课程过滤、空态四分支、追加列表主体。
@@ -1602,16 +1861,17 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
 
   const hiddenWorks = applyQueryAndCourse(PIPELINES.work.items.filter(w => hiddenStore.has("work", w)), courseNameMap);
   const hiddenExams = applyQueryAndCourse(PIPELINES.exam.items.filter(e => hiddenStore.has("exam", e)), courseNameMap);
-  log("渲染已隐藏列表: 作业 " + hiddenWorks.length + " 个, 考试 " + hiddenExams.length + " 个, 排序 " + mode);
+  const hiddenTasks = applyQueryAndCourse(PIPELINES.task.items.filter(t => hiddenStore.has("task", t)), taskNameMap);
+  log("渲染已隐藏列表: 作业 " + hiddenWorks.length + " 个, 考试 " + hiddenExams.length + " 个, 任务 " + hiddenTasks.length + " 个, 排序 " + mode);
 
-  if (hiddenWorks.length + hiddenExams.length === 0) {
+  if (hiddenWorks.length + hiddenExams.length + hiddenTasks.length === 0) {
     if (hasQueryOrCourse()) {
       content.appendChild(el("div", { class: "empty" }, emptyFilterNodes("已隐藏条目")));
     } else {
       // 空态引导：告知用户隐藏入口
       content.appendChild(el("div", { class: "empty" }, [
-        el("div", { class: "empty-title", text: "暂无已隐藏的作业或考试" }),
-        el("div", { class: "empty-tip", text: "右键作业或考试可以将其隐藏" })
+        el("div", { class: "empty-title", text: "暂无已隐藏的作业、考试或任务" }),
+        el("div", { class: "empty-tip", text: "右键条目可以将其隐藏" })
       ]));
     }
     return { workCount: 0, examCount: 0 };
@@ -1629,6 +1889,12 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
       tip: "右键考试可以将其隐藏",
       count: hiddenExams.length,
       build: c => appendExamBody(c, hiddenExams, courseNameMap, examDesktopMaps, mode, { context: "hidden", flatHeader: false })
+    },
+    {
+      label: "已隐藏任务",
+      tip: "右键任务可以将其隐藏",
+      count: hiddenTasks.length,
+      build: c => appendTaskBody(c, hiddenTasks, taskNameMap, mode, { context: "hidden", flatHeader: false })
     }
   ];
 
@@ -1643,7 +1909,7 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
     }
     s.build(content);
   }
-  return { workCount: hiddenWorks.length, examCount: hiddenExams.length };
+  return { workCount: hiddenWorks.length, examCount: hiddenExams.length, taskCount: hiddenTasks.length };
 }
 
 // 打开单个考试：优先电脑版，回退手机版（过期条目在 buildExamList 的点击处已拦截）
@@ -1827,10 +2093,25 @@ const PIPELINES = {
     flags: { silent: false, force: false },
     ts: 0,
     source: ""
+  },
+  task: {
+    label: "任务",
+    cacheKey: "chaoxing.cache.tasks.v2",
+    loadingText: "正在逐科目检查任务…",
+    trackFeature: "fetch_tasks",
+    cacheField: "taskNameMap",
+    setExtra: v => { taskNameMap = v; },
+    items: [],
+    loaded: false,
+    inflight: null,
+    flags: { silent: false, force: false },
+    ts: 0,
+    source: ""
   }
 };
 
 let courseNameMap = {};
+let taskNameMap = {};
 let examDesktopMaps = {};
 
 // 数据指纹：静默刷新前后逐字段比较（相同则跳过重绘、保留滚动位置）。
@@ -1867,7 +2148,7 @@ let preferredCourseKey = "";
 // 「高级」页签不持久化（默认隐藏，需连点版本号解锁）。
 const UI_PREFS_KEY = "chaoxing.uiPrefs.v1";
 const VALID_SORT = new Set(["deadline-asc", "deadline-desc", "default"]);
-const VALID_TAB = new Set(["work", "exam", "hidden"]);
+const VALID_TAB = new Set(["work", "exam", "task", "hidden"]);
 
 function readUiPrefs() {
   return readJsonStorage(UI_PREFS_KEY, {
@@ -2024,6 +2305,7 @@ let hintTimer = null;
 // 当前页签展示的数据来源：已隐藏页取作业与考试里更旧的那份
 function hintInfo() {
   if (activeTab === "exam") return PIPELINES.exam.loaded ? { ts: PIPELINES.exam.ts, src: PIPELINES.exam.source } : null;
+  if (activeTab === "task") return PIPELINES.task.loaded ? { ts: PIPELINES.task.ts, src: PIPELINES.task.source } : null;
   if (activeTab === "hidden") {
     const list = [];
     if (PIPELINES.work.loaded) list.push({ ts: PIPELINES.work.ts, src: PIPELINES.work.source });
@@ -2145,11 +2427,11 @@ function createEnsure(kind, { fetchAndApply }) {
           /* 未登录走登录卡，不再用底部 #error 长文案 */
         } else if (silent && P.loaded && !treatAsForce) {
           log("✗ 后台刷新" + P.label + "失败，保留现有数据:", err.message);
-          track("error", { error: "request_failed" });
+          track("error", { error: "request_failed", detail: err.message });
         } else {
           showError(err.message || String(err));
           setStatus("加载失败");
-          track("error", { error: "request_failed" });
+          track("error", { error: "request_failed", detail: err.message });
         }
       } finally {
         P.inflight = null;
@@ -2215,7 +2497,29 @@ const ensureExams = createEnsure("exam", {
   }
 });
 
-// 打开页面：按上次保存的页签加载对应数据（作业 / 考试 / 已隐藏）。
+// 确保任务（课堂活动）数据就绪。只在点开「任务」页签或在该页签点刷新时调用。
+const ensureTasks = createEnsure("task", {
+  async fetchAndApply({ silent }) {
+    const { names, courses } = await fetchCourseCatalog();
+    if (!courses.length) throw new NeedLoginError("登录后仍无法读取课程，无法检查任务。");
+    const items = await buildAllTasks(courses);
+    hiddenStore.migrateBareIds("task", items);
+    const P = PIPELINES.task;
+    const same = silent && P.loaded &&
+      fingerprintItems(P.items, "taskId", { extraHash: JSON.stringify(taskNameMap) }) ===
+      fingerprintItems(items, "taskId", { extraHash: JSON.stringify(names) });
+    taskNameMap = names;
+    P.items = items;
+    P.loaded = true;
+    P.ts = Date.now();
+    P.source = "net";
+    writeCache("task", { items, taskNameMap: names });
+    log("任务:", items.length, "个（有效", items.filter(t => !t.expired).length, "）");
+    return same;
+  }
+});
+
+// 打开页面：按上次保存的页签加载对应数据（作业 / 考试 / 任务 / 已隐藏）。
 // 90 秒内命中缓存时 ensureWorks/ensureExams 会直接返回，全程 0 请求。
 async function bootstrap() {
   if (setupAgreement()) return; // 未同意：遮罩已弹出，禁止 track / render / 拉数据
@@ -2229,6 +2533,8 @@ async function ensureForTab(tab, { force = false } = {}) {
   const opts = { force };
   if (tab === "exam") {
     if (force || !PIPELINES.exam.loaded) await ensureExams(opts);
+  } else if (tab === "task") {
+    if (force || !PIPELINES.task.loaded) await ensureTasks(opts);
   } else if (tab === "hidden") {
     if (force || !PIPELINES.work.loaded) await ensureWorks(opts);
     if (force || !PIPELINES.exam.loaded) await ensureExams(opts);
@@ -2298,7 +2604,9 @@ function render(opts = {}) {
 
   const hiddenWorkCount = hiddenStore.size("work");
   const hiddenExamCount = hiddenStore.size("exam");
-  syncCourseSelect(PIPELINES.work.items.concat(PIPELINES.exam.items), courseNameMap);
+  const courseItems = PIPELINES.work.items.concat(PIPELINES.exam.items, PIPELINES.task.items);
+  const courseNames = Object.assign({}, courseNameMap, taskNameMap);
+  syncCourseSelect(courseItems, courseNames);
   if (activeTab === "exam") {
     if (PIPELINES.exam.loaded) rehydrateItems(PIPELINES.exam.items);
     const visible = PIPELINES.exam.items.filter(e => !hiddenStore.has("exam", e));
@@ -2308,13 +2616,23 @@ function render(opts = {}) {
     if (hiddenExamCount) parts.push(`已隐藏 ${hiddenExamCount}`);
     if (shown.length !== visible.length) parts.push(`显示 ${shown.length}`);
     setStatus(parts.join(" · "));
+  } else if (activeTab === "task") {
+    if (PIPELINES.task.loaded) rehydrateItems(PIPELINES.task.items);
+    const visible = PIPELINES.task.items.filter(t => !hiddenStore.has("task", t));
+    const shown = renderTasks(PIPELINES.task.items, onlyPending, onlySubmittable, taskNameMap, sortMode, { context: "task" });
+    const s = summarizeItems(visible);
+    const parts = [`进行中 ${s.pending}`, `未过期 ${s.submittable}`, `已结束 ${s.expired}`];
+    if (hiddenStore.size("task")) parts.push(`已隐藏 ${hiddenStore.size("task")}`);
+    if (shown.length !== visible.length) parts.push(`显示 ${shown.length}`);
+    setStatus(parts.join(" · "));
   } else if (activeTab === "hidden") {
     if (PIPELINES.work.loaded) rehydrateItems(PIPELINES.work.items);
     if (PIPELINES.exam.loaded) rehydrateItems(PIPELINES.exam.items);
-    const shown = renderHidden(courseNameMap, examDesktopMaps, sortMode) || { workCount: 0, examCount: 0 };
-    const shownTotal = shown.workCount + shown.examCount;
-    const hiddenTotal = hiddenWorkCount + hiddenExamCount;
-    setStatus(`已隐藏：作业 ${hiddenWorkCount} 个 · 考试 ${hiddenExamCount} 个` +
+    const shown = renderHidden(courseNameMap, examDesktopMaps, sortMode) || { workCount: 0, examCount: 0, taskCount: 0 };
+    const hiddenTaskCount = hiddenStore.size("task");
+    const shownTotal = shown.workCount + shown.examCount + (shown.taskCount || 0);
+    const hiddenTotal = hiddenWorkCount + hiddenExamCount + hiddenTaskCount;
+    setStatus(`已隐藏：作业 ${hiddenWorkCount} 个 · 考试 ${hiddenExamCount} 个 · 任务 ${hiddenTaskCount} 个` +
       (shownTotal !== hiddenTotal ? ` · 显示 ${shownTotal}` : ""));
   } else {
     if (PIPELINES.work.loaded) rehydrateItems(PIPELINES.work.items);
@@ -2334,6 +2652,8 @@ function render(opts = {}) {
     setStatus(PIPELINES.work.loadingText);
   } else if (activeTab === "exam" && !PIPELINES.exam.loaded) {
     setStatus(PIPELINES.exam.loadingText);
+  } else if (activeTab === "task" && !PIPELINES.task.loaded) {
+    setStatus(PIPELINES.task.loadingText);
   } else if (activeTab === "hidden" && (!PIPELINES.work.loaded || !PIPELINES.exam.loaded)) {
     if (!PIPELINES.work.loaded && !PIPELINES.exam.loaded) setStatus("正在逐科目检查作业与考试…");
     else if (!PIPELINES.work.loaded) setStatus(PIPELINES.work.loadingText);
@@ -2372,6 +2692,9 @@ function restoreAllHidden() {
   }
   for (const e of PIPELINES.exam.items) {
     if (hiddenStore.has("exam", e) && hiddenStore.restore("exam", e)) changed = true;
+  }
+  for (const t of PIPELINES.task.items) {
+    if (hiddenStore.has("task", t) && hiddenStore.restore("task", t)) changed = true;
   }
   if (changed) {
     log("全部恢复已隐藏条目");
@@ -2449,7 +2772,7 @@ if (loginForm) {
       await refreshCurrentTab();
     } catch (err) {
       setLoginError(err.message || String(err));
-      track("error", { error: "login_failed" });
+      track("error", { error: "login_failed", detail: err.message });
     } finally {
       if (btn) btn.disabled = false;
     }
