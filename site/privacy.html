@@ -203,9 +203,12 @@
       <div class="privacy">
         <h3>收集范围</h3>
         <p>首次打开扩展时，须在欢迎页点「同意并继续」后，才会向作者服务器 <code>https://ssl.dagongren.tech/event</code> 发送匿名使用事件；点「不同意」则不发送。JSON 载荷只有：</p>
-        <p><code>{"event":"feature_used","version":"&lt;扩展版本&gt;","feature":"app_open"}</code> 或 <code>{"event":"error","version":"&lt;扩展版本&gt;","error":"login_failed"}</code>。</p>
-        <p><code>feature</code> 枚举：<code>app_open</code>、<code>login</code>、<code>fetch_works</code>、<code>fetch_exams</code>、<code>open_work</code>、<code>open_exam</code>、<code>refresh</code>、<code>hide_item</code>、<code>restore_item</code>。<code>error</code> 枚举：<code>login_failed</code> / <code>need_login</code> / <code>request_failed</code>。</p>
+        <p><code>{"event":"feature_used","version":"&lt;扩展版本&gt;","feature":"app_open"}</code> 或 <code>{"event":"error","version":"&lt;扩展版本&gt;","error":"login_failed"}</code>。除上述固定字段外，不发送错误详情或其他自定义字段。</p>
+        <p><code>feature</code> 枚举：<code>app_open</code>、<code>login</code>、<code>fetch_works</code>、<code>fetch_exams</code>、<code>fetch_tasks</code>、<code>open_work</code>、<code>open_exam</code>、<code>open_task</code>、<code>refresh</code>、<code>hide_item</code>、<code>restore_item</code>、<code>restore_all</code>。<code>error</code> 枚举：<code>login_failed</code> / <code>need_login</code> / <code>request_failed</code>。</p>
         <p>JSON <strong>不含</strong>手机号、密码、课程名、作业标题、答卷内容、页面 URL，也不写入 <code>install_id</code> 或其他持久客户端 ID。HTTPS 连接本身仍会让服务器看到你的 IP、User-Agent 和扩展页 Origin，这些不在 JSON 里，也无法从本机关掉。</p>
+
+        <h3>升级与更新日志</h3>
+        <p>浏览器报告扩展完成升级后，扩展会在本机 <code>chrome.storage.local</code> 记录待展示的起止版本号；首次安装不记录。打开扩展页时会向 <code>https://ssl.dagongren.tech/changelog.json</code> 发起 GET 请求读取公开更新日志，请求不携带手机号、密码、课程或作业内容，也不发送匿名事件。连续升级且尚未查看时会保留最早的起始版本；关闭更新日志弹窗后删除这条待展示记录。</p>
 
         <h3>用途</h3>
         <p>了解功能使用量和登录 / 请求失败情况，便于排错和判断哪些功能值得保留。统计数据不用于广告、画像或向第三方出售。</p>
@@ -217,13 +220,13 @@
         <p>欢迎页点「同意并继续」后不再提示；点「不同意」则不发送匿名事件，且无法使用扩展，下次打开仍须同意。已同意后可清除扩展页站点数据或卸载扩展。因为没有用户标识，已经发出的匿名事件无法按人删除。</p>
 
         <h3>第三方接收方</h3>
-        <p><code>ssl.dagongren.tech</code> 是作者用于接收上述匿名事件的端点，仅此用途。本站 <code>refree.rth1.xyz</code> 只托管本隐私政策，扩展介绍文章托管在博客园，两者均不接收扩展上报。作业、考试、登录请求只发给 <code>*.chaoxing.com</code>。</p>
+        <p><code>ssl.dagongren.tech</code> 是作者用于接收上述匿名事件和托管公开更新日志的站点，仅提供这两类扩展接口。本站 <code>refree.rth1.xyz</code> 只托管本隐私政策，扩展介绍文章托管在博客园，两者均不接收扩展上报。作业、考试、登录请求只发给 <code>*.chaoxing.com</code>。</p>
         <p>扩展内「留言反馈」会打开金山文档表单 <code>f.wps.cn</code>。那是你主动点击后的导航，扩展不会自动向金山发送数据；该表单受金山自己的隐私政策约束。</p>
 
-        <h3>本机保存的登录凭据与课程缓存</h3>
+        <h3>本机保存的登录凭据与内容缓存</h3>
         <p>你可以只复用浏览器里已有的学习通登录态，不必在扩展里输入密码。若选择在扩展内登录并勾选「记住并自动登录」，手机号和密码用 AES-GCM 加密写入本机 IndexedDB，密钥标记为不可导出。这只能避免明文落盘，不能防止同源脚本解密——扩展没有第二把用户密钥。凭据只用于向 <code>passport2.chaoxing.com/fanyalogin</code> 提交，不会进入统计通道。不勾选则不保存。旧版曾把明文写在 <code>localStorage</code>，当前版本读取后会立刻删除该明文键。</p>
-        <p>登录跳转下发的 cookie 若因跨站限制没被浏览器保存，扩展会用 <code>tabs</code> 权限临时打开一个学习通页面（后台标签，加载后立即关闭）来完成同一次跳转。不读取该页面内容，也不把页面发给作者服务器。</p>
-        <p>作业 / 考试标题、课程名、截止时间和打开用的链接会缓存在本机扩展页 <code>localStorage</code>，方便下次秒开；这些缓存不上传到作者服务器。</p>
+        <p>登录跳转下发的 cookie 若因跨站限制没被浏览器保存，扩展会临时打开一个学习通页面（后台标签，加载后立即关闭）来完成同一次跳转。这些标签页操作无需申请 <code>tabs</code> 权限。不读取该页面内容，也不把页面发给作者服务器。</p>
+        <p>作业、考试和课堂任务的标题、课程名、类型、状态、截止时间和打开用的链接会分别缓存在本机扩展页 <code>localStorage</code>，方便下次秒开；90 秒内视为新鲜缓存，过期后先显示旧数据再后台刷新，刷新失败不会覆盖已有缓存。这些缓存不上传到作者服务器。</p>
 
         <h3>联系方式</h3>
         <p>通过扩展内「留言反馈」，或 Edge 附加组件商店该条目的反馈渠道联系作者。</p>
@@ -235,7 +238,7 @@
         <a href="https://www.cnblogs.com/mianfeijiaocheng/p/23100258" target="_blank" rel="noopener">扩展介绍</a>
         <a href="privacy.html">隐私政策</a>
       </div>
-      <div>学习通作业聚合 · v1.2.4 · 仅供学习辅助使用</div>
+      <div>学习通作业聚合 · v1.2.6 · 仅供学习辅助使用</div>
       <div style="margin-top:6px;">本站点非学习通官方，与超星集团无关。</div>
     </footer>
   </div>

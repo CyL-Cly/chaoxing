@@ -46,7 +46,7 @@
           <div class="toolbar">
             <button id="refreshBtn" class="control-button primary-btn">刷新</button>
             <button id="restoreAllBtn" class="control-button" type="button" style="display:none">全部恢复</button>
-            <input id="searchInput" class="search-input" type="search" placeholder="搜索标题或课程" autocomplete="off" spellcheck="false" />
+            <input id="searchInput" class="search-input" type="search" placeholder="搜索标题或课程" aria-label="搜索标题或课程" autocomplete="off" spellcheck="false" />
             <label class="sort-label">课程
               <select id="courseSelect" class="sort-select">
                 <option value="">全部课程</option>
@@ -88,15 +88,15 @@
       </div>
 
       <!-- 加载遮罩：只覆盖右侧内容区；命中新鲜缓存时不会出现（默认隐藏） -->
-      <div id="loading" class="loading" style="display:none">
+      <div id="loading" class="loading" role="status" aria-live="polite" style="display:none">
         <div class="spinner"></div>
         <span id="loadingText">正在逐科目检查作业…</span>
       </div>
 
       <!-- 未登录：盖住右侧内容区，不挡左侧导航 -->
-      <div id="loginCard" class="login-overlay" style="display:none">
+      <div id="loginCard" class="login-overlay" role="dialog" aria-labelledby="loginTitle" style="display:none">
         <form id="loginForm" class="login-panel" autocomplete="on">
-          <h2 class="login-title">登录学习通</h2>
+          <h2 id="loginTitle" class="login-title">登录学习通</h2>
           <p class="login-hint">不想在此输入账号密码？可点下方「打开学习通登录页」自行登录，扩展只复用浏览器已有的登录状态，不会接触你的密码。<br />若在此填写并勾选记住，凭据会加密保存在本机扩展页，只用于自动登录学习通，不会上传。</p>
           <label class="login-field">手机号
             <input id="loginPhone" class="login-input" type="tel" name="username" inputmode="tel" maxlength="20" autocomplete="username" spellcheck="false" />
@@ -105,7 +105,7 @@
             <input id="loginPassword" class="login-input" type="password" name="password" maxlength="64" autocomplete="current-password" />
           </label>
           <label class="filter login-remember"><input type="checkbox" id="loginRemember" />记住并自动登录</label>
-          <div id="loginError" class="login-error" style="display:none"></div>
+          <div id="loginError" class="login-error" role="alert" style="display:none"></div>
           <button id="loginSubmit" class="control-button primary-btn login-submit" type="submit">登录</button>
           <div class="login-actions">
             <button id="loginOpenPage" class="btn small" type="button">打开学习通登录页</button>
@@ -121,12 +121,12 @@
   <div id="error" class="error" style="display:none;"></div>
 
   <!-- 首次打开的欢迎协议门禁：未同意前拦住整个页面；已同意（allow）不再弹出 -->
-  <div id="agreementOverlay" class="agreement-overlay" hidden>
+  <div id="agreementOverlay" class="agreement-overlay" role="dialog" aria-modal="true" aria-labelledby="agreementTitle" hidden>
     <div class="agreement-panel">
       <img class="agreement-logo" src="icon128.png" alt="" />
       <div class="agreement-hello">欢迎使用</div>
-      <h2 class="agreement-title">学习通作业聚合</h2>
-      <p class="agreement-desc">汇总本学期作业和考试，在电脑上打开作答页。</p>
+      <h2 id="agreementTitle" class="agreement-title">学习通作业聚合</h2>
+      <p class="agreement-desc">汇总本学期作业、考试和课堂任务，在电脑上打开对应页面。</p>
       <p class="agreement-linkline">详情请查看<a id="agreementLink" href="https://refree.rth1.xyz/agreement.html" target="_blank" rel="noopener noreferrer">《用户协议》</a></p>
       <div class="agreement-actions">
         <button type="button" id="agreementConfirm" class="control-button primary-btn">同意并继续</button>
@@ -134,6 +134,21 @@
       </div>
       <p id="agreementBlocked" class="agreement-blocked" hidden>未同意用户协议，无法使用</p>
     </div>
+  </div>
+
+  <!-- 升级后逐版展示远程更新日志；只有用户关闭后才清除待展示记录 -->
+  <div id="releaseNotesOverlay" class="release-notes-overlay" role="dialog" aria-modal="true" aria-labelledby="releaseNotesTitle" aria-describedby="releaseNotesRange" hidden>
+    <section class="release-notes-panel" tabindex="-1">
+      <div class="release-notes-kicker">更新完成</div>
+      <h2 id="releaseNotesTitle" class="release-notes-title">本次更新内容</h2>
+      <p id="releaseNotesRange" class="release-notes-range"></p>
+      <p id="releaseNotesStatus" class="release-notes-status" role="status" aria-live="polite">正在加载更新日志…</p>
+      <div id="releaseNotesList" class="release-notes-list"></div>
+      <div class="release-notes-actions">
+        <button type="button" id="releaseNotesRetry" class="control-button" hidden>重新加载</button>
+        <button type="button" id="releaseNotesClose" class="control-button primary-btn">暂不查看</button>
+      </div>
+    </section>
   </div>
 
   <!-- 纯工具函数先于 app.js 引入（经典脚本，挂全局；见 tests.js 的单测） -->

@@ -2,14 +2,15 @@
   "manifest_version": 3,
   "default_locale": "zh_CN",
   "name": "__MSG_extName__",
-  "version": "1.2.4",
+  "version": "1.2.6",
   "description": "__MSG_extDescription__",
   "permissions": [
-    "tabs"
+    "storage"
   ],
   "host_permissions": [
     "https://*.chaoxing.com/*",
-    "https://ssl.dagongren.tech/event"
+    "https://ssl.dagongren.tech/event",
+    "https://ssl.dagongren.tech/changelog.json"
   ],
   "background": {
     "service_worker": "background.js"

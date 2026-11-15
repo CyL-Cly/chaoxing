@@ -10,7 +10,9 @@
 <li><strong>电脑版直达</strong>：点击作业直接打开 mooc2 的电脑版作答页。个别作业在电脑版集合页里找不到对应链接，会自动回退到手机版作答页，保证能打开。</li>
 <li><strong>过滤</strong>：可以勾选「仅看未完成」「仅看可提交」快速筛选；已经过期的作业会自动标出来，避免误点。</li>
 <li><strong>考试</strong>：单独一个「考试」标签页。已完成的考试可以直达电脑版查看试卷；还没交卷的只打开该课程的考试列表页，进去之后的考试码、验证码、人脸识别这些流程还是走学习通自己的，扩展不碰。</li>
-<li><strong>刷新</strong>：交完一项回到面板点一下「刷新」，状态立刻更新。</li>
+<li><strong>课堂任务</strong>：单独一个「任务」标签页，按课程聚合签到、签退、抢答、主题讨论、选人、问卷、评分、分组任务、随堂练习、投票、互动练习和分组讨论，显示进行中或已结束状态，并打开对应的学习通页面。</li>
+<li><strong>刷新与缓存</strong>：作业、考试和任务分别在本机缓存，90 秒内再次打开可直接使用；过期后先显示旧数据再后台更新，点「刷新」会绕过缓存，只刷新当前页签。刷新失败不会清空已有数据。</li>
+<li><strong>逐版更新日志</strong>：扩展升级后显示本次跨过的每个版本的更新说明；日志独立托管，修正日志不需要重新下载扩展。</li>
 </ul>
 <p>再强调一下边界：这个扩展<strong>只做导航聚合</strong>，不代答、不代交、不改学习进度。打开的都还是学习通官方页面。</p>
 
@@ -24,10 +26,12 @@
 <p>如果打开作业提示「未登录」，先手动访问一次 <code>https://mooc2-ans.chaoxing.com/visit/interaction</code>，确认网页版登录态生效，再回来刷新即可。</p>
 
 <h2>三、权限说明</h2>
-<p>写扩展我比较在意权限能少则少，清单里没有申请 <code>storage</code>、<code>cookies</code> 这些敏感权限。申请了 <code>tabs</code>，只用来在登录跳转的 cookie 被浏览器丢掉时，临时打开一个学习通页面把会话补上，加载后立即关闭，不读取页面内容。host 权限只有两条：</p>
+<p>扩展只申请以下 host 权限和 <code>storage</code> 权限，未申请 <code>tabs</code>、<code>history</code> 或 <code>cookies</code> 权限。登录跳转的 cookie 若被浏览器丢掉，会临时打开一个学习通后台标签页把会话补上，加载后立即关闭；这些标签页操作无需申请 <code>tabs</code> 权限，也不读取页面内容。</p>
 <ul>
 <li><code>https://*.chaoxing.com/*</code>：读取你自己的作业/考试列表、完成登录。之所以用通配子域，是因为登录、作业、考试接口散在 <code>passport2</code>、<code>mooc2-ans</code> 等好几个子域上，打开链接时还会 302 跳转，写死单个主机根本不够用。</li>
-<li><code>https://ssl.dagongren.tech/event</code>：匿名使用统计（只含事件名和扩展版本号，比如 <code>{"event":"feature_used","version":"1.1.18","feature":"fetch_works"}</code>），首次打开时点「同意并继续」才会发，不同意就不发。</li>
+<li><code>https://ssl.dagongren.tech/event</code>：匿名使用统计（只含事件名、扩展版本号及固定的功能或错误枚举值，比如 <code>{"event":"feature_used","version":"1.2.4","feature":"fetch_works"}</code>），首次打开时点「同意并继续」才会发，不同意就不发，不发送错误详情。</li>
+<li><code>https://ssl.dagongren.tech/changelog.json</code>：升级后读取公开的逐版本更新日志，不发送课程、账号或作业内容。</li>
+<li><code>storage</code>：只在本机保存待展示的起止版本号，关闭更新日志弹窗后删除；不用于同步账号或课程内容。</li>
 </ul>
 <p>不会做的事：不读非学习通域的页面；作业内容、课程名、账号密码不发给作者服务器；不在后台常驻。完整的隐私政策见<a href="https://refree.rth1.xyz/privacy.html" target="_blank" rel="noopener">这里</a>。</p>
 
@@ -37,4 +41,4 @@
 <p><strong>怎么更新？</strong> 商店渠道自动更新；想本地调试的话，在 <code>chrome://extensions</code> 开「开发者模式」加载解压后的文件夹即可。</p>
 
 <h2>五、写在最后</h2>
-<p>当前版本 v1.1.18。遇到问题或想提需求，可以通过扩展内的「留言反馈」或 Edge 商店页面的反馈渠道找我。就是一个很小的工具，希望能帮你省下每天翻作业列表的那十几分钟。</p>
+<p>当前版本 v1.2.6。遇到问题或想提需求，可以通过扩展内的「留言反馈」或 Edge 商店页面的反馈渠道找我。就是一个很小的工具，希望能帮你省下每天翻作业列表的那十几分钟。</p>

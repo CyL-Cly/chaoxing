@@ -56,12 +56,56 @@ function formatAgo(ms) {
   return Math.floor(min / 60) + " 小时前";
 }
 
+// Chrome 版本号：1-4 段十进制整数，非零段不能有前导零。
+function versionParts(version) {
+  if (typeof version !== "string" || !/^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){0,3}$/.test(version)) return null;
+  const parts = version.split(".").map(Number);
+  return parts.some(n => !Number.isSafeInteger(n) || n > 65535) ? null : parts;
+}
+
+function compareVersions(a, b) {
+  const left = versionParts(a);
+  const right = versionParts(b);
+  if (!left || !right) throw new Error("非法版本号");
+  for (let i = 0; i < 4; i++) {
+    const diff = (left[i] || 0) - (right[i] || 0);
+    if (diff) return diff < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+// 取 (fromVersion, toVersion] 内的更新说明，最新版本在前。
+// 远端 JSON 是不可信输入：这里同时过滤结构非法、重复版本和空更新项。
+function releasesBetween(releases, fromVersion, toVersion) {
+  if (!Array.isArray(releases) || !versionParts(fromVersion) || !versionParts(toVersion)) return [];
+  const seen = new Set();
+  const selected = [];
+  for (const release of releases) {
+    if (!release || typeof release !== "object" || !versionParts(release.version)) continue;
+    if (seen.has(release.version) || !Array.isArray(release.changes) || !release.changes.length) continue;
+    const changes = release.changes.filter(text => typeof text === "string" && text.trim()).map(text => text.trim());
+    if (!changes.length) continue;
+    let afterFrom;
+    let atOrBeforeTo;
+    try {
+      afterFrom = compareVersions(release.version, fromVersion) > 0;
+      atOrBeforeTo = compareVersions(release.version, toVersion) <= 0;
+    } catch (e) {
+      continue;
+    }
+    if (!afterFrom || !atOrBeforeTo) continue;
+    seen.add(release.version);
+    selected.push({ version: release.version, changes });
+  }
+  return selected.sort((a, b) => compareVersions(b.version, a.version));
+}
+
 // 课堂活动是否已结束。彩图 = 有效；灰图 = 过期；logo 缺失时按 status 判（2 = 已结束，其余视为有效）。
 // 活动列表接口的 logo 规则通用：active_type_N_blue.png / active_type_N.png = 有效，active_type_N_gray.png = 过期。
 function isTaskExpired(logo, status) {
   const file = String(logo || "");
   if (file.includes("_gray.png")) return true;
-  if (file.includes("_blue.png")) return false;
+  if (file) return false;
   return Number(status) === 2;
 }
 
@@ -95,5 +139,5 @@ function taskTypeLabel(activeType, item) {
 
 // 扩展页按经典脚本引入时挂全局；Node 测试走 CommonJS 导出
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { parseQuery, parseRemainMs, formatRemain, formatAgo, isTaskExpired, taskTypeLabel };
+  module.exports = { parseQuery, parseRemainMs, formatRemain, formatAgo, versionParts, compareVersions, releasesBetween, isTaskExpired, taskTypeLabel };
 }

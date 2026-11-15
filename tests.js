@@ -6,7 +6,44 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { parseQuery, parseRemainMs, formatRemain, formatAgo, isTaskExpired, taskTypeLabel } = require("./app.util.js");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const { parseQuery, parseRemainMs, formatRemain, formatAgo, versionParts, compareVersions, releasesBetween, isTaskExpired, taskTypeLabel } = require("./app.util.js");
+
+const appSource = fs.readFileSync(require.resolve("./app.js"), "utf8");
+const backgroundSource = fs.readFileSync(require.resolve("./background.js"), "utf8");
+
+function functionSource(source, name) {
+  const functionStart = source.indexOf(`function ${name}(`);
+  assert.notEqual(functionStart, -1, `源码中应存在 ${name}()`);
+  const start = source.slice(functionStart - 6, functionStart) === "async " ? functionStart - 6 : functionStart;
+  const bodyStart = source.indexOf(") {", functionStart) + 1;
+  let depth = 0;
+  for (let i = bodyStart; i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    if (source[i] === "}" && --depth === 0) return source.slice(start, i + 1);
+  }
+  throw new Error(`无法提取 ${name}()`);
+}
+
+function appFunctionSource(name) {
+  return functionSource(appSource, name);
+}
+
+function loadAppFunctions(names, globals = {}, prelude = "") {
+  const context = vm.createContext({ console, URL, URLSearchParams, ...globals });
+  const exports = names.join(", ");
+  vm.runInContext(`${prelude}\n${names.map(appFunctionSource).join("\n")}\nglobalThis.appFunctions = { ${exports} };`, context);
+  return context.appFunctions;
+}
+
+function loadBackgroundFunctions(names, globals = {}, prelude = "") {
+  const context = vm.createContext({ console, ...globals });
+  const exports = names.join(", ");
+  const source = names.map(name => functionSource(backgroundSource, name)).join("\n");
+  vm.runInContext(`${prelude}\n${source}\nglobalThis.backgroundFunctions = { ${exports} };`, context);
+  return context.backgroundFunctions;
+}
 
 test("parseQuery 基本解析与编码值", () => {
   assert.deepEqual(parseQuery("a=1&b=2"), { a: "1", b: "2" });
@@ -49,6 +86,7 @@ test("isTaskExpired 灰图过期、蓝图/无后缀有效，缺 logo 按 status 
   assert.equal(isTaskExpired("https://x/active_type_2_blue.png?v=7", 2), false);
   assert.equal(isTaskExpired("https://x/active_type_42_gray.png?v=1", 1), true);
   assert.equal(isTaskExpired("https://x/active_type_35.png?v=7", 1), false);
+  assert.equal(isTaskExpired("https://x/active_type_2.png?v=7", 2), false);
   assert.equal(isTaskExpired("", 2), true);
   assert.equal(isTaskExpired("", 1), false);
   assert.equal(isTaskExpired(null, 0), false);
@@ -82,4 +120,206 @@ test("formatAgo 相对时间文案", () => {
   assert.equal(formatAgo(90 * 1000), "1 分钟前");
   assert.equal(formatAgo(59 * 60 * 1000), "59 分钟前");
   assert.equal(formatAgo(90 * 60 * 1000), "1 小时前");
+});
+
+test("版本比较按数字段处理并拒绝非法格式", () => {
+  assert.deepEqual(versionParts("1.2.3"), [1, 2, 3]);
+  assert.equal(versionParts("1.02.3"), null);
+  assert.equal(versionParts("1.2.65536"), null);
+  assert.equal(compareVersions("1.2.10", "1.2.9"), 1);
+  assert.equal(compareVersions("1.2", "1.2.0.0"), 0);
+  assert.equal(compareVersions("1.1.18", "1.2.1"), -1);
+});
+
+test("1.2.1 升到 1.2.5 恰好选择四个版本且最新在前", () => {
+  const releases = [
+    { version: "1.2.5", changes: ["五"] },
+    { version: "1.2.4", changes: ["四"] },
+    { version: "1.2.3", changes: ["三"] },
+    { version: "1.2.2", changes: ["二"] },
+    { version: "1.2.1", changes: ["一"] },
+    { version: "1.2.6", changes: ["尚未安装"] }
+  ];
+  const selected = releasesBetween(releases, "1.2.1", "1.2.5");
+  assert.equal(selected.length, 4);
+  assert.deepEqual(Array.from(selected, item => item.version), ["1.2.5", "1.2.4", "1.2.3", "1.2.2"]);
+  assert.deepEqual(releasesBetween(releases, "1.2.5", "1.2.5"), []);
+});
+
+test("更新日志过滤远端畸形、重复和空白条目", () => {
+  const selected = releasesBetween([
+    { version: "1.2.2", changes: ["  有效内容  ", "", null] },
+    { version: "1.2.2", changes: ["重复版本"] },
+    { version: "1.2.3", changes: ["", "  "] },
+    { version: "1.02.4", changes: ["非法版本"] },
+    null
+  ], "1.2.1", "1.2.5");
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].changes[0], "有效内容");
+});
+
+test("后台连续升级保留最早未查看版本，安装不弹日志", async () => {
+  const key = "chaoxing.releaseNotes.pending.v1";
+  let currentVersion = "1.2.2";
+  const store = {};
+  const chrome = {
+    runtime: { getManifest: () => ({ version: currentVersion }) },
+    storage: { local: {
+      get: async name => ({ [name]: store[name] }),
+      set: async values => { Object.assign(store, values); },
+      remove: async name => { delete store[name]; }
+    } }
+  };
+  const { recordInstalledVersion } = loadBackgroundFunctions(
+    ["isChromeVersion", "recordInstalledVersion"],
+    { chrome },
+    `const RELEASE_NOTES_PENDING_KEY = ${JSON.stringify(key)};`
+  );
+
+  await recordInstalledVersion({ reason: "update", previousVersion: "1.2.1" });
+  assert.equal(store[key].fromVersion, "1.2.1");
+  assert.equal(store[key].toVersion, "1.2.2");
+
+  currentVersion = "1.2.5";
+  await recordInstalledVersion({ reason: "update", previousVersion: "1.2.2" });
+  assert.equal(store[key].fromVersion, "1.2.1");
+  assert.equal(store[key].toVersion, "1.2.5");
+
+  await recordInstalledVersion({ reason: "install" });
+  assert.equal(Object.hasOwn(store, key), false);
+});
+
+test("parseWorks 支持只有 workRelationId 的列表项", () => {
+  const nodes = {
+    'p[aria-hidden="true"]': { textContent: "  作业标题  " },
+    ".status": { textContent: "  未交  " },
+    ".fr": null,
+    img: null
+  };
+  const li = {
+    getAttribute: name => name === "data" ? "/work/doHomeWorkNew?workRelationId=123&courseId=45&clazzId=67" : null,
+    querySelector: selector => nodes[selector] || null,
+    querySelectorAll: selector => selector === "span" ? [] : []
+  };
+  class DOMParserStub {
+    parseFromString() {
+      return { querySelectorAll: selector => selector === "li" ? [li] : [] };
+    }
+  }
+  const { parseWorks } = loadAppFunctions(["parseListItems", "parseWorks"], {
+    DOMParser: DOMParserStub,
+    parseQuery,
+    parseRemainMs,
+    $: (selector, root) => root.querySelector(selector),
+    $$: (selector, root) => [...root.querySelectorAll(selector)]
+  });
+
+  const items = parseWorks("<li></li>");
+  assert.equal(items.length, 1);
+  assert.equal(items[0].workId, "123");
+  assert.equal(items[0].title, "作业标题");
+  assert.equal(items[0].courseId, "45");
+  assert.equal(items[0].clazzId, "67");
+});
+
+test("fingerprintItems 覆盖截止时间与打开方式相关字段", () => {
+  const { fingerprintItems } = loadAppFunctions(["fingerprintItems"]);
+  const base = {
+    courseId: "45", clazzId: "67", workId: "123", status: "未交",
+    expired: false, title: "作业", deadline: 1000, rawUrl: "https://example.test/a",
+    typeLabel: "作业", openKind: "desktop"
+  };
+  const options = { extraOf: item => `${item.typeLabel}|${item.openKind}` };
+  const original = fingerprintItems([base], "workId", options);
+  for (const patch of [
+    { deadline: 2000 },
+    { rawUrl: "https://example.test/b" },
+    { typeLabel: "考试" },
+    { openKind: "mobile" }
+  ]) {
+    assert.notEqual(fingerprintItems([{ ...base, ...patch }], "workId", options), original, JSON.stringify(patch));
+  }
+});
+
+test("track 仅在明确允许时发送，且不包含 detail", () => {
+  let consent = null;
+  const requests = [];
+  const { track } = loadAppFunctions(
+    ["readTelemetryConsent", "getManifestVersion", "track"],
+    {
+      localStorage: { getItem: () => consent },
+      chrome: { runtime: { getManifest: () => ({ version: "1.2.3" }) } },
+      fetch: (url, options) => {
+        requests.push({ url, options });
+        return Promise.resolve();
+      }
+    },
+    'const TELEMETRY_URL = "https://telemetry.invalid/event";\n' +
+    'const TELEMETRY_CONSENT_KEY = "chaoxing.telemetry.consent.v1";\n' +
+    "let cachedManifestVersion = null;"
+  );
+
+  for (const value of [null, "deny"]) {
+    consent = value;
+    track("error", { error: "network", detail: "敏感详情" });
+    assert.equal(requests.length, 0, `consent=${value} 不应发送`);
+  }
+
+  consent = "allow";
+  track("error", { error: "network", detail: "敏感详情" });
+  assert.equal(requests.length, 1);
+  const body = JSON.parse(requests[0].options.body);
+  assert.deepEqual(body, { event: "error", version: "1.2.3", error: "network" });
+  assert.equal(Object.hasOwn(body, "detail"), false);
+});
+
+test("rehydrateItems 更新过期状态且保留未来有效项状态", () => {
+  const { rehydrateItems } = loadAppFunctions(["rehydrateItems"]);
+  const now = Date.now();
+  const past = { deadline: now - 60_000, expired: false, status: "进行中" };
+  const future = { deadline: now + 60_000, expired: false, status: "进行中" };
+  rehydrateItems([past, future]);
+
+  assert.equal(past.expired, true);
+  assert.match(past.status, /截止|过期|结束/);
+  assert.ok(past.remainMs <= 0);
+  assert.equal(future.expired, false);
+  assert.equal(future.status, "进行中");
+  assert.ok(future.remainMs > 0);
+});
+
+test("buildAllExamDesktopMaps 复用签名覆盖考试状态与入口字段", async () => {
+  const calls = [];
+  const buildExamDesktopMap = async (courseId, clazzId, exams) => {
+    calls.push(exams.map(exam => ({ ...exam })));
+    return Object.fromEntries(exams.map(exam => [`desktop-${exam.examId}-${exam.status}`, `https://example.test/${exam.examId}`]));
+  };
+  const { buildAllExamDesktopMaps } = loadAppFunctions(
+    ["groupByCourse", "buildAllExamDesktopMaps"],
+    { buildExamDesktopMap, log: () => {} }
+  );
+  const base = {
+    courseId: "c", clazzId: "k", examId: "1", status: "未交",
+    expired: false, rawUrl: "https://example.test/start"
+  };
+  const key = "c_k";
+  const prevMaps = { [key]: { 1: "https://example.test/old" } };
+
+  const unchanged = await buildAllExamDesktopMaps([{ ...base }], prevMaps, { reuse: true, prevItems: [{ ...base }] });
+  assert.equal(unchanged[key], prevMaps[key]);
+  assert.equal(calls.length, 0);
+
+  for (const patch of [
+    { examId: "2" },
+    { status: "已交" },
+    { rawUrl: "https://example.test/changed" }
+  ]) {
+    const before = calls.length;
+    const maps = await buildAllExamDesktopMaps([{ ...base, ...patch }], prevMaps, { reuse: true, prevItems: [{ ...base }] });
+    assert.equal(calls.length, before + 1, `字段变化应重新探测: ${JSON.stringify(patch)}`);
+    assert.notEqual(maps[key], prevMaps[key]);
+  }
+
+  const expired = await buildAllExamDesktopMaps([{ ...base, expired: true }], prevMaps, { reuse: true, prevItems: [{ ...base }] });
+  assert.deepEqual(Object.keys(expired[key]), []);
 });
