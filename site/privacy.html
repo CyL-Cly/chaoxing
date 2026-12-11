@@ -204,7 +204,7 @@
         <h3>收集范围</h3>
         <p>首次打开扩展时，须在欢迎页点「同意并继续」后，才会向作者服务器 <code>https://ssl.dagongren.tech/event</code> 发送匿名使用事件；点「不同意」则不发送。JSON 载荷只有：</p>
         <p><code>{"event":"feature_used","version":"&lt;扩展版本&gt;","feature":"app_open"}</code> 或 <code>{"event":"error","version":"&lt;扩展版本&gt;","error":"login_failed"}</code>。除上述固定字段外，不发送错误详情或其他自定义字段。</p>
-        <p><code>feature</code> 枚举：<code>app_open</code>、<code>login</code>、<code>fetch_works</code>、<code>fetch_exams</code>、<code>fetch_tasks</code>、<code>open_work</code>、<code>open_exam</code>、<code>open_task</code>、<code>refresh</code>、<code>hide_item</code>、<code>restore_item</code>、<code>restore_all</code>。<code>error</code> 枚举：<code>login_failed</code> / <code>need_login</code> / <code>request_failed</code>。</p>
+        <p><code>feature</code> 枚举：<code>app_open</code>、<code>login</code>、<code>fetch_works</code>、<code>fetch_exams</code>、<code>fetch_tasks</code>、<code>open_work</code>、<code>open_exam</code>、<code>open_task</code>、<code>refresh</code>、<code>hide_item</code>、<code>restore_item</code>、<code>restore_all</code>。<code>error</code> 为 <code>login_failed</code>、<code>need_login</code>、<code>request_failed</code> 或固定的网络诊断代码，例如 <code>fetch_login_dns</code>。扩展通过 <code>webRequest</code> 在本机识别当前扩展页发出的学习通请求的网络失败原因，上报时使用固定的请求类别和原因代码。</p>
         <p>JSON <strong>不含</strong>手机号、密码、课程名、作业标题、答卷内容、页面 URL，也不写入 <code>install_id</code> 或其他持久客户端 ID。HTTPS 连接本身仍会让服务器看到你的 IP、User-Agent 和扩展页 Origin，这些不在 JSON 里，也无法从本机关掉。</p>
 
         <h3>升级与更新日志</h3>
@@ -238,7 +238,7 @@
         <a href="https://www.cnblogs.com/mianfeijiaocheng/p/23100258" target="_blank" rel="noopener">扩展介绍</a>
         <a href="privacy.html">隐私政策</a>
       </div>
-      <div>学习通作业聚合 · v1.2.6 · 仅供学习辅助使用</div>
+      <div>学习通作业聚合 · v1.2.8 · 仅供学习辅助使用</div>
       <div style="margin-top:6px;">本站点非学习通官方，与超星集团无关。</div>
     </footer>
   </div>

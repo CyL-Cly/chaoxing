@@ -137,7 +137,58 @@ function taskTypeLabel(activeType, item) {
   return TASK_TYPE_LABELS[t] || "活动";
 }
 
+// 学生完成状态与活动结束状态分开保存：done / pending / unknown。
+// 42、14 看提交；5、50 看回复；其他课堂活动没有这套状态。
+function taskCompletionKind(activeType) {
+  const t = Number(activeType);
+  if (t === 42 || t === 14) return "submit";
+  if (t === 5 || t === 50) return "reply";
+  return "";
+}
+
+function taskCompletionLabel(activeType, completion) {
+  const kind = taskCompletionKind(activeType);
+  if (!kind) return "";
+  if (completion === "done") return kind === "submit" ? "已提交" : "已回复";
+  if (completion === "pending") return kind === "submit" ? "未提交" : "未回复";
+  return "状态未知";
+}
+
+// 与学习通作答页一致：pptUserAttend.status=3 才是已提交；没有参与记录是未提交。
+function quizCompletion(data) {
+  if (!data || Number(data.result) !== 1 || !data.data || typeof data.data !== "object") return "unknown";
+  return data.data.pptUserAttend && Number(data.data.pptUserAttend.status) === 3 ? "done" : "pending";
+}
+
+// 讨论页 window.obj.user 是单行 JSON，后面紧跟 topic；只取 puid，不保存姓名等资料。
+function parseDiscussionUserPuid(html) {
+  const match = /\buser\s*:\s*(\{[^\r\n]*\})\s*,\s*\r?\n\s*topic\s*:/.exec(String(html || ""));
+  if (!match) return "";
+  try {
+    const puid = JSON.parse(match[1]).puid;
+    return /^\d+$/.test(String(puid || "")) ? String(puid) : "";
+  } catch (e) {
+    return "";
+  }
+}
+
+// 官方模板使用 createrPuid；create_puid/puid 是兼容兜底。二级回复也算回复过。
+function isOwnDiscussionReply(reply, puid) {
+  if (!reply || !/^\d+$/.test(String(puid || ""))) return false;
+  const own = String(puid);
+  const matches = item => {
+    if (!item || typeof item !== "object") return false;
+    const author = item.createrPuid != null ? item.createrPuid : item.create_puid != null ? item.create_puid : item.puid;
+    return author != null && String(author) === own;
+  };
+  return matches(reply) || (Array.isArray(reply.second_data) && reply.second_data.some(matches));
+}
+
 // 扩展页按经典脚本引入时挂全局；Node 测试走 CommonJS 导出
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { parseQuery, parseRemainMs, formatRemain, formatAgo, versionParts, compareVersions, releasesBetween, isTaskExpired, taskTypeLabel };
+  module.exports = {
+    parseQuery, parseRemainMs, formatRemain, formatAgo, versionParts, compareVersions, releasesBetween,
+    isTaskExpired, taskTypeLabel, taskCompletionKind, taskCompletionLabel, quizCompletion,
+    parseDiscussionUserPuid, isOwnDiscussionReply
+  };
 }

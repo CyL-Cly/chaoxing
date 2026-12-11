@@ -464,6 +464,53 @@ aside nav ul li button.tab .tab-label {
     outline-offset: 2px;
 }
 
+/* Keep the native select behavior and only style the course picker. */
+@supports (appearance: base-select) and selector(::picker(select)) {
+    #courseSelect,
+    #courseSelect::picker(select) {
+        appearance: base-select;
+    }
+
+    #courseSelect::picker(select) {
+        max-height: min(22rem, 50dvh);
+        max-width: min(22rem, calc(100dvw - 24px));
+        overflow: hidden auto;
+        overscroll-behavior-y: contain;
+        color: var(--text);
+        background: var(--bg-input);
+        border: 1px solid var(--line-strong);
+        border-radius: var(--radius-sm);
+        box-shadow: var(--shadow);
+    }
+
+    #courseSelect option {
+        padding: 6px 10px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    #courseSelect option:checked,
+    #courseSelect option:hover,
+    #courseSelect option:focus-visible {
+        background: var(--accent-soft);
+    }
+
+    /* Keep the track and thumb visible without hovering when the list overflows. */
+    #courseSelect::picker(select)::-webkit-scrollbar {
+        width: 12px;
+    }
+
+    #courseSelect::picker(select)::-webkit-scrollbar-track {
+        background: var(--line);
+    }
+
+    #courseSelect::picker(select)::-webkit-scrollbar-thumb {
+        background: var(--text-muted);
+        border: 2px solid var(--line);
+        border-radius: 999px;
+    }
+}
+
 /* ---------- Buttons ---------- */
 .control-button {
     padding: 8px 16px;

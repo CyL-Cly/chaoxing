@@ -124,7 +124,7 @@ function flushLogBuffer() {
   for (const text of logBuffer.splice(0)) appendLogLine(body, text);
 }
 
-// 匿名遥测：只发 event / feature / version，不含账号、课程、作业内容。
+// 匿名遥测：只发事件、版本和固定的功能或错误代码。
 // 未同意则必须在欢迎页确认；已 allow 不再提示。
 const TELEMETRY_URL = "https://ssl.dagongren.tech/event";
 const TELEMETRY_CONSENT_KEY = "chaoxing.telemetry.consent.v1";
@@ -242,18 +242,141 @@ function warmChaoxing(url) {
   return pending;
 }
 
+const CX_NETWORK_REASONS = new Map([
+  ["net::ERR_INTERNET_DISCONNECTED", "offline"],
+  ["net::ERR_NETWORK_CHANGED", "network_changed"],
+  ["net::ERR_NAME_NOT_RESOLVED", "dns"],
+  ["net::ERR_NAME_RESOLUTION_FAILED", "dns"],
+  ["net::ERR_DNS_TIMED_OUT", "dns"],
+  ["net::ERR_CONNECTION_TIMED_OUT", "timeout"],
+  ["net::ERR_TIMED_OUT", "timeout"],
+  ["net::ERR_CONNECTION_RESET", "connection_reset"],
+  ["net::ERR_CONNECTION_CLOSED", "connection_closed"],
+  ["net::ERR_EMPTY_RESPONSE", "connection_closed"],
+  ["net::ERR_CONNECTION_REFUSED", "connection_refused"],
+  ["net::ERR_ADDRESS_UNREACHABLE", "unreachable"],
+  ["net::ERR_PROXY_CONNECTION_FAILED", "proxy"],
+  ["net::ERR_TUNNEL_CONNECTION_FAILED", "proxy"],
+  ["net::ERR_SSL_PROTOCOL_ERROR", "tls"],
+  ["net::ERR_BLOCKED_BY_CLIENT", "blocked"],
+  ["net::ERR_BLOCKED_BY_ADMINISTRATOR", "blocked"],
+  ["net::ERR_TOO_MANY_REDIRECTS", "redirect"],
+  ["net::ERR_HTTP2_PROTOCOL_ERROR", "http_protocol"],
+  ["net::ERR_QUIC_PROTOCOL_ERROR", "http_protocol"]
+]);
+
+function cxNetworkReason(error) {
+  if (typeof error === "string" && error.startsWith("net::ERR_CERT_")) return "tls";
+  return CX_NETWORK_REASONS.get(error);
+}
+
+function cxRequestScope(path) {
+  if (path === "/fanyalogin") return "login";
+  if (path === "/mooc2-ans/visit/courselistdata") return "courses";
+  if (path.startsWith("/work/") || path.endsWith("/stucoursemiddle")) return "work";
+  if (path.startsWith("/exam-ans/")) return "exam";
+  if (path.startsWith("/v2/apis/") || path.startsWith("/pc/invitation/")) return "task";
+  return "chaoxing";
+}
+
+function isFetchNetworkError(error) {
+  return error?.name === "TimeoutError" || (error?.name === "TypeError" && error.message === "Failed to fetch");
+}
+
+let cxRequestObserver;
+const diagnosedCxErrors = new WeakSet();
+
+async function observeCxRequests() {
+  if (!chrome.webRequest) return null;
+  const tab = await chrome.tabs.getCurrent();
+  if (tab?.id == null) return null;
+
+  const pending = new Map();
+  const requests = new Map();
+  const filter = { urls: ["https://*.chaoxing.com/*"], types: ["xmlhttprequest"], tabId: tab.id };
+  const fromThisTab = details => details.tabId === tab.id && details.initiator === location.origin && details.frameId === 0;
+  chrome.webRequest.onBeforeRequest.addListener(details => {
+    if (!fromThisTab(details) || requests.has(details.requestId)) return;
+    const attempts = pending.get(details.method + " " + details.url);
+    if (!attempts) return;
+    const unmatched = [...attempts].filter(attempt => !attempt.requestId);
+    if (unmatched.length > 1) {
+      // URL 与方法完全相同的并发请求有歧义，只上报确定归属的原因。
+      for (const attempt of unmatched) attempt.ambiguous = true;
+    }
+    const attempt = unmatched[0];
+    if (!attempt || attempt.ambiguous) return;
+    attempt.requestId = details.requestId;
+    requests.set(details.requestId, attempt);
+  }, filter);
+  chrome.webRequest.onErrorOccurred.addListener(details => {
+    if (fromThisTab(details)) requests.get(details.requestId)?.setReason(cxNetworkReason(details.error));
+  }, filter);
+
+  return (url, method) => {
+    const key = method + " " + url;
+    const attempts = pending.get(key) || new Set();
+    const attempt = {};
+    attempt.reason = new Promise(resolve => { attempt.setReason = resolve; });
+    attempt.close = () => {
+      if (attempt.requestId) requests.delete(attempt.requestId);
+      attempts.delete(attempt);
+      if (!attempts.size) pending.delete(key);
+    };
+    attempts.add(attempt);
+    pending.set(key, attempts);
+    return attempt;
+  };
+}
+
+async function trackCxNetworkError(url, error, attempt) {
+  try {
+    let reason = error.name === "TimeoutError" ? "timeout" : undefined;
+    if (!reason && attempt) {
+      // 扩展事件和 fetch 拒绝可能先后到达，短暂等待只影响遥测。
+      let wait;
+      reason = await Promise.race([attempt.reason, new Promise(resolve => { wait = setTimeout(resolve, 250); })]);
+      clearTimeout(wait);
+    }
+    reason ||= navigator.onLine === false ? "offline" : "unknown";
+    track("error", { error: `fetch_${cxRequestScope(url.pathname)}_${reason}` });
+  } finally {
+    attempt?.close();
+  }
+}
+
 async function cxFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   if (!headers.has("accept")) headers.set("accept", "text/html,application/xhtml+xml,*/*;q=0.8");
+  const diagnosticUrl = readTelemetryConsent() === "allow" && chaoxingHttpsUrl(url, location.href);
+  let target;
+  let attempt;
+  if (diagnosticUrl) {
+    target = new URL(diagnosticUrl);
+    target.hash = "";
+    cxRequestObserver ??= observeCxRequests().catch(() => null);
+    const start = await cxRequestObserver;
+    attempt = start?.(target.href, (options.method || "GET").toUpperCase());
+  }
   // 默认 30s 超时中止（AbortSignal.timeout 需 Chrome 103+，manifest 未声明更低版本下限）；
   // 调用方自带 signal 时不覆盖。超时抛 TimeoutError，由各调用方的 catch 统一处理。
-  const res = await fetch(url, {
-    ...options,
-    credentials: "include",
-    headers,
-    signal: options.signal ?? AbortSignal.timeout(30000)
-  });
-  return res;
+  try {
+    return await fetch(url, {
+      ...options,
+      credentials: "include",
+      headers,
+      signal: options.signal ?? AbortSignal.timeout(30000)
+    });
+  } catch (error) {
+    if (target && isFetchNetworkError(error)) {
+      diagnosedCxErrors.add(error);
+      trackCxNetworkError(target, error, attempt).catch(() => {});
+      attempt = null;
+    }
+    throw error;
+  } finally {
+    attempt?.close();
+  }
 }
 
 function isLoginRedirect(text, loginDetect) {
@@ -272,8 +395,8 @@ async function fetchWithFallback(url, options = {}, loginDetect, label = url) {
 // ============ 登录（passport2 / fanyalogin） ============
 
 class NeedLoginError extends Error {
-  constructor(message) {
-    super(message || "需要登录学习通");
+  constructor(message, options) {
+    super(message || "需要登录学习通", options);
     this.name = "NeedLoginError";
   }
 }
@@ -610,8 +733,8 @@ async function ensureLoggedIn() {
         autoLoginOk = true;
       } catch (e) {
         log("✗ 自动登录失败:", e.message);
-        track("error", { error: "login_failed" });
-        throw new NeedLoginError(e.message);
+        if (!diagnosedCxErrors.has(e)) track("error", { error: "login_failed" });
+        throw new NeedLoginError(e.message, { cause: e });
       }
     } finally {
       loginInflight = null;
@@ -634,7 +757,7 @@ async function handleLoginFailure(err, { silent, loaded, treatAsForce, label }) 
       }
     } else {
       await showLoginCard(err.message);
-      track("error", { error: "need_login" });
+      if (!diagnosedCxErrors.has(err.cause)) track("error", { error: "need_login" });
     }
     return true;
   }
@@ -1024,6 +1147,10 @@ async function fetchCourseNames() {
 const TASK_FID = "405";
 const TASK_LIST_URL = "https://mobilelearn.chaoxing.com/v2/apis/active/student/activelist";
 const TASK_DISCUSS_INFO_URL = "https://mobilelearn.chaoxing.com/v2/apis/discuss/getTopicDiscussInfo";
+const TASK_QUIZ_DETAIL_URL = "https://mobilelearn.chaoxing.com/v2/apis/quiz/quizDetail";
+const TASK_QUIZ_DETAIL2_URL = "https://mobilelearn.chaoxing.com/v2/apis/quiz/quizDetail2";
+const TASK_STATUS_CONCURRENCY = 4;
+const TASK_DISCUSS_MAX_PAGES = 50;
 const TASK_TYPES = new Set([2, 74, 4, 5, 50, 11, 14, 23, 35, 42, 43, 68, 82]);
 
 // 本课活动列表页（组头「打开本课活动」与 35 等复杂类型的回退地址共用）。
@@ -1086,6 +1213,7 @@ function parseActiveTasks(data, courseId, clazzId) {
       typeLabel: label,
       title: (it.nameOne || "").trim() || label,
       status: expired ? "已结束" : "进行中",
+      completion: taskCompletionKind(t) ? "unknown" : null,
       expired,
       deadline: !expired && end ? end : null,
       remainMs: !expired && end ? end - Date.now() : null,
@@ -1134,6 +1262,171 @@ async function fetchTasksForCourse(courseId, clazzId) {
   return parseActiveTasks(JSON.parse(text), courseId, clazzId);
 }
 
+// 完成状态接口均为只读 JSON。业务结构不符合预期时按未通过检测处理，由调用方标为 unknown。
+async function fetchTaskJson(url, label, validate, referrer = SIGNIN_PAGE) {
+  let parsed = null;
+  const { text, ok, status } = await fetchWithFallback(
+    url,
+    {
+      headers: {
+        accept: "application/json, text/plain, */*",
+        "x-requested-with": "XMLHttpRequest"
+      },
+      referrer
+    },
+    t => {
+      try {
+        parsed = JSON.parse(t);
+        return !validate(parsed);
+      } catch (e) {
+        parsed = null;
+        return true;
+      }
+    },
+    label
+  );
+  if (!ok) {
+    if (isAuthFailure(text, status)) throw new NeedLoginError("登录后仍无法读取任务完成状态。");
+    throw new Error(label + " 请求失败或响应异常 status=" + status);
+  }
+  return parsed;
+}
+
+async function fetchQuizTaskCompletion(item) {
+  const v2 = Number(item.activeType) === 42;
+  const url = cxUrl(v2 ? TASK_QUIZ_DETAIL2_URL : TASK_QUIZ_DETAIL_URL, {
+    activeId: item.taskId,
+    moreClassAttendEnc: "",
+    DB_STRATEGY: v2 ? "PRIMARY_KEY" : "",
+    STRATEGY_PARA: v2 ? "activeId" : ""
+  });
+  const data = await fetchTaskJson(
+    url,
+    "练习/问卷状态 " + item.taskId,
+    d => d && Number(d.result) === 1 && d.data && typeof d.data === "object"
+  );
+  return quizCompletion(data);
+}
+
+async function fetchDiscussionInfo(taskId) {
+  const data = await fetchTaskJson(
+    cxUrl(TASK_DISCUSS_INFO_URL, { activeId: taskId }),
+    "讨论状态信息 " + taskId,
+    d => d && Number(d.result) === 1 && d.data && d.data.uuid && d.data.bbsid
+  );
+  return data.data;
+}
+
+function discussionOrigin(info) {
+  const candidate = info.groupwebDomain || info.topicV3Url || "https://groupweb.chaoxing.com";
+  const safe = chaoxingHttpsUrl(candidate);
+  return safe ? new URL(safe).origin : "";
+}
+
+// 同批讨论共享一次当前用户 ID 请求；只保留 puid，不把页面或个人信息写入缓存。
+async function fetchDiscussionUserPuid(info) {
+  const pageUrl = chaoxingHttpsUrl(info.topicV3Url);
+  if (!pageUrl) throw new Error("讨论页地址无效，无法识别当前用户");
+  const load = () => fetchWithFallback(
+    pageUrl,
+    { referrer: SIGNIN_PAGE },
+    t => !parseDiscussionUserPuid(t),
+    "讨论当前用户 " + (info.activeId || "")
+  );
+  let { text, ok, status } = await load();
+  if (!ok && isAuthFailure(text, status)) {
+    await warmChaoxing(pageUrl);
+    ({ text, ok, status } = await load());
+  }
+  const puid = ok ? parseDiscussionUserPuid(text) : "";
+  if (!puid) throw new Error("讨论当前用户识别失败 status=" + status);
+  return puid;
+}
+
+async function fetchDiscussionReplyPage(info, { top = false, lastValue = null, lastAuxValue = null } = {}) {
+  const origin = discussionOrigin(info);
+  if (!origin) throw new Error("讨论接口域名无效");
+  const url = cxUrl(origin + (top ? "/pc/invitation/getTopReplyList" : "/pc/invitation/getReplyList"), {
+    bbsid: info.bbsid,
+    uuid: info.uuid,
+    order: "2",
+    lastValue,
+    lastAuxValue
+  });
+  return fetchTaskJson(
+    url,
+    (top ? "讨论置顶回复 " : "讨论回复 ") + (info.activeId || ""),
+    d => d && d.status === true && Array.isArray(d.datas),
+    chaoxingHttpsUrl(info.topicV3Url) || SIGNIN_PAGE
+  );
+}
+
+async function fetchDiscussionTaskCompletion(item, getPuid) {
+  const info = await fetchDiscussionInfo(item.taskId);
+  const puid = await getPuid(info);
+  let lastValue = null;
+  let lastAuxValue = null;
+  let reachedEnd = false;
+  const offsets = new Set();
+
+  // 未找到本人回复时不能只看第一页；只有读到末页并再检查置顶回复，才能判未回复。
+  for (let page = 0; page < TASK_DISCUSS_MAX_PAGES; page++) {
+    const data = await fetchDiscussionReplyPage(info, { lastValue, lastAuxValue });
+    if (data.datas.some(reply => isOwnDiscussionReply(reply, puid))) return "done";
+    const poff = data.poff || {};
+    if (!data.datas.length || Number(poff.lastPage) === 1) {
+      reachedEnd = true;
+      break;
+    }
+    if (poff.lastValue == null || poff.lastValue === "") throw new Error("讨论回复分页缺少偏移量");
+    const signature = JSON.stringify([poff.lastValue, poff.lastAuxValue == null ? null : poff.lastAuxValue]);
+    if (offsets.has(signature)) throw new Error("讨论回复分页偏移重复");
+    offsets.add(signature);
+    lastValue = poff.lastValue;
+    lastAuxValue = poff.lastAuxValue;
+  }
+  if (!reachedEnd) throw new Error("讨论回复超过分页上限，状态未确定");
+
+  const top = await fetchDiscussionReplyPage(info, { top: true });
+  return top.datas.some(reply => isOwnDiscussionReply(reply, puid)) ? "done" : "pending";
+}
+
+async function mapTaskStatuses(items, limit, worker) {
+  let next = 0;
+  const lanes = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      await worker(items[index], index);
+    }
+  });
+  await Promise.all(lanes);
+}
+
+async function enrichTaskCompletions(items) {
+  const targets = items.filter(item => taskCompletionKind(item.activeType));
+  let puidPromise = null;
+  const getPuid = info => {
+    if (!puidPromise) {
+      puidPromise = fetchDiscussionUserPuid(info).catch(e => {
+        puidPromise = null;
+        throw e;
+      });
+    }
+    return puidPromise;
+  };
+  await mapTaskStatuses(targets, TASK_STATUS_CONCURRENCY, async item => {
+    try {
+      item.completion = taskCompletionKind(item.activeType) === "submit"
+        ? await fetchQuizTaskCompletion(item)
+        : await fetchDiscussionTaskCompletion(item, getPuid);
+    } catch (e) {
+      item.completion = "unknown";
+      log("⚠ 任务完成状态读取失败", item.taskId, e.message);
+    }
+  });
+  return items;
+}
+
 // 逐课串行。任一课程失败都放弃整批提交，避免残缺列表覆盖完整缓存。
 async function buildAllTasks(courses) {
   const items = [];
@@ -1165,6 +1458,7 @@ async function buildAllTasks(courses) {
   if (failed) {
     throw loginErr || new Error(failed + " 门课程的任务列表获取失败，已保留原有数据");
   }
+  await enrichTaskCompletions(items);
   return items;
 }
 
@@ -1489,7 +1783,7 @@ function sortByDeadline(list, mode) {
   const withTime = [];
   const withoutTime = [];
   for (const it of list) {
-    if (it.deadline == null || statusClass(it.status) === "done") withoutTime.push(it);
+    if (it.deadline == null || !isPendingItem(it)) withoutTime.push(it);
     else withTime.push(it);
   }
   const dir = mode === SORT_DESC ? -1 : 1;
@@ -1573,6 +1867,8 @@ function emptyFilterNodes(kindLabel) {
 }
 
 function isPendingItem(it) {
+  if (it.completion === "done") return false;
+  if (it.completion === "pending" || it.completion === "unknown") return true;
   return statusClass(it.status) !== "done";
 }
 
@@ -1687,7 +1983,7 @@ function buildItemChildren(item, courseNameMap, showCourse, linkMeta) {
     }));
   }
   children.push(el("span", { class: "work-title", text: item.title }));
-  const dl = deadlineEl(item.remainMs, statusClass(item.status) === "done");
+  const dl = deadlineEl(item.remainMs, !isPendingItem(item));
   if (dl) children.push(dl);
   children.push(el("span", {
     class: "work-link-type",
@@ -1727,6 +2023,15 @@ function buildTaskList(items, courseNameMap, showCourse, opts = {}) {
       style: t.expired ? "" : "color:var(--link-type-pc)",
       title: "打开" + t.typeLabel
     });
+    if (taskCompletionKind(t.activeType)) {
+      const completion = t.completion || "unknown";
+      const label = taskCompletionLabel(t.activeType, completion);
+      children.push(el("span", {
+        class: `badge task-completion ${completion === "done" ? "done" : completion === "pending" ? "pending" : "review"}`,
+        text: label,
+        title: completion === "unknown" ? label + "，请打开详情确认" : label
+      }));
+    }
     const li = addHiddenControls(t, "task", { children, isHiddenView, idKey: "taskId" });
     li.addEventListener("click", async () => {
       if (t.openKind === "discuss") await openDiscussTask(t);
@@ -2335,7 +2640,7 @@ const PIPELINES = {
   },
   task: {
     label: "任务",
-    cacheKey: "chaoxing.cache.tasks.v2",
+    cacheKey: "chaoxing.cache.tasks.v3",
     loadingText: "正在逐科目检查任务…",
     trackFeature: "fetch_tasks",
     cacheField: "taskNameMap",
@@ -2360,7 +2665,7 @@ function fingerprintItems(items, idField, { extraOf = null, extraHash = "" } = {
   const body = items.map(it =>
     [
       it.courseId, it.clazzId, it[idField], it.status, it.expired ? 1 : 0,
-      it.title, it.deadline, it.rawUrl, it.course, it.typeLabel, it.openKind,
+      it.title, it.deadline, it.rawUrl, it.course, it.typeLabel, it.openKind, it.completion,
       extraOf ? extraOf(it) : ""
     ].join("\t")
   ).join("\n");
@@ -2680,16 +2985,14 @@ function createEnsure(kind, { fetchAndApply }) {
         // 失败不覆盖已有数据与缓存：静默刷新失败只在日志里提示
         // 期间若点了「刷新」，按手动刷新把错误展示出来
         const treatAsForce = force || P.flags.force;
-        if (await handleLoginFailure(err, { silent, loaded: P.loaded, treatAsForce, label: P.label })) {
-          /* 未登录走登录卡，不再用底部 #error 长文案 */
-        } else if (silent && P.loaded && !treatAsForce) {
+        if (await handleLoginFailure(err, { silent, loaded: P.loaded, treatAsForce, label: P.label })) return;
+        if (silent && P.loaded && !treatAsForce) {
           log("✗ 后台刷新" + P.label + "失败，保留现有数据:", err.message);
-          track("error", { error: "request_failed" });
         } else {
           showError(err.message || String(err));
           setStatus("加载失败");
-          track("error", { error: "request_failed" });
         }
+        if (!diagnosedCxErrors.has(err)) track("error", { error: "request_failed" });
       } finally {
         P.inflight = null;
         P.flags = { silent: false, force: false };
@@ -2771,7 +3074,9 @@ const ensureTasks = createEnsure("task", {
     P.ts = Date.now();
     P.source = "net";
     writeCache("task", { items, taskNameMap: names });
-    log("任务:", items.length, "个（有效", items.filter(t => !t.expired).length, "）");
+    log("任务:", items.length, "个（有效", items.filter(t => !t.expired).length,
+      "; 已提交/回复", items.filter(t => t.completion === "done").length,
+      "; 状态未知", items.filter(t => t.completion === "unknown").length, "）");
     return same;
   }
 });
@@ -3047,7 +3352,7 @@ if (loginForm) {
       await refreshCurrentTab();
     } catch (err) {
       setLoginError(err.message || String(err));
-      track("error", { error: "login_failed" });
+      if (!diagnosedCxErrors.has(err)) track("error", { error: "login_failed" });
     } finally {
       if (btn) btn.disabled = false;
       if (clearBtn) clearBtn.disabled = false;

@@ -8,7 +8,11 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
-const { parseQuery, parseRemainMs, formatRemain, formatAgo, versionParts, compareVersions, releasesBetween, isTaskExpired, taskTypeLabel } = require("./app.util.js");
+const {
+  parseQuery, parseRemainMs, formatRemain, formatAgo, versionParts, compareVersions, releasesBetween,
+  isTaskExpired, taskTypeLabel, taskCompletionKind, taskCompletionLabel, quizCompletion,
+  parseDiscussionUserPuid, isOwnDiscussionReply
+} = require("./app.util.js");
 
 const appSource = fs.readFileSync(require.resolve("./app.js"), "utf8");
 const backgroundSource = fs.readFileSync(require.resolve("./background.js"), "utf8");
@@ -111,6 +115,111 @@ test("taskTypeLabel 各类型名称与 35 分组/个人区分", () => {
   assert.equal(taskTypeLabel(35), "个人任务");
   assert.equal(taskTypeLabel(99), "活动");
   assert.equal(taskTypeLabel(undefined), "活动");
+});
+
+test("任务完成状态类型与徽标文案", () => {
+  assert.equal(taskCompletionKind(42), "submit");
+  assert.equal(taskCompletionKind("14"), "submit");
+  assert.equal(taskCompletionKind(5), "reply");
+  assert.equal(taskCompletionKind(50), "reply");
+  assert.equal(taskCompletionKind(2), "");
+  assert.equal(taskCompletionLabel(42, "done"), "已提交");
+  assert.equal(taskCompletionLabel(14, "pending"), "未提交");
+  assert.equal(taskCompletionLabel(5, "done"), "已回复");
+  assert.equal(taskCompletionLabel(50, "pending"), "未回复");
+  assert.equal(taskCompletionLabel(42, "unknown"), "状态未知");
+  assert.equal(taskCompletionLabel(2, "done"), "");
+});
+
+test("quizCompletion 仅 status=3 为已提交，畸形响应为未知", () => {
+  assert.equal(quizCompletion({ result: 1, data: { pptUserAttend: { status: 3 } } }), "done");
+  assert.equal(quizCompletion({ result: 1, data: { pptUserAttend: { status: "3" } } }), "done");
+  assert.equal(quizCompletion({ result: 1, data: { pptUserAttend: { status: 1 } } }), "pending");
+  assert.equal(quizCompletion({ result: 1, data: { pptUserAttend: null } }), "pending");
+  assert.equal(quizCompletion({ result: 0, data: null }), "unknown");
+  assert.equal(quizCompletion(null), "unknown");
+});
+
+test("讨论页只解析当前用户 puid，畸形输入返回空", () => {
+  const html = `window.obj = {\n\tuser:{"name":"不保存","puid":420126524},\n\ttopic:{"id":1}\n};`;
+  assert.equal(parseDiscussionUserPuid(html), "420126524");
+  assert.equal(parseDiscussionUserPuid("user:{bad json},\ntopic:{}"), "");
+  assert.equal(parseDiscussionUserPuid("user:{\"puid\":null},\ntopic:{}"), "");
+  assert.equal(parseDiscussionUserPuid(""), "");
+});
+
+test("讨论回复识别本人一级和二级回复，不认领他人回复", () => {
+  assert.equal(isOwnDiscussionReply({ createrPuid: 420126524 }, "420126524"), true);
+  assert.equal(isOwnDiscussionReply({ create_puid: 420126524 }, 420126524), true);
+  assert.equal(isOwnDiscussionReply({ createrPuid: 1, second_data: [{ createrPuid: 420126524 }] }, "420126524"), true);
+  assert.equal(isOwnDiscussionReply({ createrPuid: 1 }, "420126524"), false);
+  assert.equal(isOwnDiscussionReply({ createrPuid: 420126524 }, ""), false);
+  assert.equal(isOwnDiscussionReply(null, "420126524"), false);
+});
+
+test("任务解析初始化完成状态，活动结束不冒充学生已完成", () => {
+  const { parseActiveTasks } = loadAppFunctions(
+    ["parseActiveTasks"],
+    { taskTypeLabel, isTaskExpired, taskCompletionKind },
+    `const TASK_TYPES = new Set([2, 5, 14, 42]);
+     function taskDetailUrl() { return "https://mobilelearn.chaoxing.com/detail"; }
+     function courseActiveListUrl() { return "https://mobilelearn.chaoxing.com/list"; }`
+  );
+  const activeList = [42, 14, 5, 2].map((activeType, index) => ({
+    id: index + 1, activeType, nameOne: String(activeType), logo: "active_type_gray.png", status: 2
+  }));
+  const items = parseActiveTasks({ data: { activeList } }, "1", "2");
+  assert.deepEqual(Array.from(items, item => item.completion), ["unknown", "unknown", "unknown", null]);
+  assert.ok(items.every(item => item.status === "已结束"));
+});
+
+test("未完成筛选优先使用学生完成状态", () => {
+  const { isPendingItem } = loadAppFunctions(["statusClass", "isPendingItem"]);
+  assert.equal(isPendingItem({ status: "进行中", completion: "done" }), false);
+  assert.equal(isPendingItem({ status: "已结束", completion: "pending" }), true);
+  assert.equal(isPendingItem({ status: "已结束", completion: "unknown" }), true);
+  assert.equal(isPendingItem({ status: "进行中", completion: null }), true);
+  assert.equal(isPendingItem({ status: "已结束", completion: null }), false);
+});
+
+test("讨论状态读取跨页并检查置顶回复", async () => {
+  const calls = [];
+  const globals = {
+    isOwnDiscussionReply,
+    fetchDiscussionInfo: async () => ({ uuid: "u", bbsid: "b" }),
+    fetchDiscussionReplyPage: async (info, opts) => {
+      calls.push(opts);
+      if (opts.top) return { datas: [{ createrPuid: 999 }] };
+      if (opts.lastValue == null) {
+        return { datas: [{ createrPuid: 1 }], poff: { lastPage: 0, lastValue: 20, lastAuxValue: "a" } };
+      }
+      return { datas: [{ createrPuid: 2 }], poff: { lastPage: 1 } };
+    }
+  };
+  const { fetchDiscussionTaskCompletion } = loadAppFunctions(
+    ["fetchDiscussionTaskCompletion"], globals, "const TASK_DISCUSS_MAX_PAGES = 50;"
+  );
+  const getPuid = async () => "420126524";
+  assert.equal(await fetchDiscussionTaskCompletion({ taskId: "a" }, getPuid), "pending");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].lastValue, 20);
+  assert.equal(calls[1].lastAuxValue, "a");
+  assert.equal(calls[2].top, true);
+
+  calls.length = 0;
+  globals.fetchDiscussionReplyPage = async (info, opts) => {
+    calls.push(opts);
+    if (opts.top) return { datas: [] };
+    if (opts.lastValue == null) {
+      return { datas: [{ createrPuid: 1 }], poff: { lastPage: 0, lastValue: 20 } };
+    }
+    return { datas: [{ createrPuid: 2, second_data: [{ createrPuid: 420126524 }] }], poff: { lastPage: 1 } };
+  };
+  const { fetchDiscussionTaskCompletion: fetchNestedCompletion } = loadAppFunctions(
+    ["fetchDiscussionTaskCompletion"], globals, "const TASK_DISCUSS_MAX_PAGES = 50;"
+  );
+  assert.equal(await fetchNestedCompletion({ taskId: "b" }, getPuid), "done");
+  assert.equal(calls.some(opts => opts.top), false);
 });
 
 test("formatAgo 相对时间文案", () => {
@@ -227,7 +336,7 @@ test("fingerprintItems 覆盖截止时间与打开方式相关字段", () => {
   const base = {
     courseId: "45", clazzId: "67", workId: "123", status: "未交",
     expired: false, title: "作业", deadline: 1000, rawUrl: "https://example.test/a",
-    typeLabel: "作业", openKind: "desktop"
+    typeLabel: "作业", openKind: "desktop", completion: "pending"
   };
   const options = { extraOf: item => `${item.typeLabel}|${item.openKind}` };
   const original = fingerprintItems([base], "workId", options);
@@ -235,7 +344,8 @@ test("fingerprintItems 覆盖截止时间与打开方式相关字段", () => {
     { deadline: 2000 },
     { rawUrl: "https://example.test/b" },
     { typeLabel: "考试" },
-    { openKind: "mobile" }
+    { openKind: "mobile" },
+    { completion: "done" }
   ]) {
     assert.notEqual(fingerprintItems([{ ...base, ...patch }], "workId", options), original, JSON.stringify(patch));
   }
