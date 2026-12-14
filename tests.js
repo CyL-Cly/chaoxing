@@ -49,6 +49,26 @@ function loadBackgroundFunctions(names, globals = {}, prelude = "") {
   return context.backgroundFunctions;
 }
 
+function courseCatalogGlobals() {
+  const fields = {
+    ".courseId": { value: "course-1" },
+    ".clazzId": { value: "class-1" },
+    ".course-name": { textContent: "  模拟课程  " }
+  };
+  const card = { querySelector: selector => fields[selector] || null };
+  class DOMParserStub {
+    parseFromString() {
+      return { querySelectorAll: selector => selector === ".course" ? [card] : [] };
+    }
+  }
+  return {
+    DOMParser: DOMParserStub,
+    $: (selector, root) => root.querySelector(selector),
+    $$: (selector, root) => [...root.querySelectorAll(selector)],
+    log: () => {}
+  };
+}
+
 test("parseQuery 基本解析与编码值", () => {
   assert.deepEqual(parseQuery("a=1&b=2"), { a: "1", b: "2" });
   assert.deepEqual(parseQuery("taskrefId=123&courseId=45"), { taskrefId: "123", courseId: "45" });
@@ -180,6 +200,202 @@ test("未完成筛选优先使用学生完成状态", () => {
   assert.equal(isPendingItem({ status: "已结束", completion: "unknown" }), true);
   assert.equal(isPendingItem({ status: "进行中", completion: null }), true);
   assert.equal(isPendingItem({ status: "已结束", completion: null }), false);
+});
+
+test("renderList 实际筛选路径统一使用个人完成状态", () => {
+  const content = { innerHTML: "", appendChild: () => {} };
+  const { renderList } = loadAppFunctions(
+    ["statusClass", "isPendingItem", "isSubmittableItem", "isActionableItem", "renderList"],
+    {
+      $: () => content,
+      hiddenStore: { has: () => false, size: () => 0 },
+      applyQueryAndCourse: list => list,
+      hasQueryOrCourse: () => false,
+      emptyFilterNodes: () => [],
+      el: () => ({}),
+      log: () => {}
+    }
+  );
+  const filter = (kind, items) => renderList({
+    kind, kindLabel: kind, items, onlyPending: true, onlySubmittable: false,
+    courseNameMap: {}, mode: "default", appendBody: () => {}
+  });
+  const tasks = [
+    { id: "进行中已完成", status: "进行中", completion: "done" },
+    { id: "进行中未完成", status: "进行中", completion: "pending" },
+    { id: "已结束未完成", status: "已结束", completion: "pending" },
+    { id: "已结束无个人状态", status: "已结束", completion: null },
+    { id: "已结束状态未知", status: "已结束", completion: "unknown" }
+  ];
+  assert.deepEqual(
+    Array.from(filter("task", tasks), item => item.id),
+    ["进行中未完成", "已结束未完成", "已结束状态未知"]
+  );
+  for (const kind of ["work", "exam"]) {
+    const items = [{ id: "未完成", status: "未交" }, { id: "已完成", status: "已交" }];
+    assert.deepEqual(Array.from(filter(kind, items), item => item.id), ["未完成"], kind);
+  }
+});
+
+test("任务状态栏区分未完成、可处理与活动结束", () => {
+  const { summarizeItems, taskSummaryParts } = loadAppFunctions([
+    "statusClass", "isPendingItem", "isSubmittableItem", "isActionableItem", "summarizeItems", "taskSummaryParts"
+  ]);
+  const summary = summarizeItems([
+    { status: "进行中", completion: "done", expired: false },
+    { status: "进行中", completion: "pending", expired: false },
+    { status: "已结束", completion: "pending", expired: true }
+  ]);
+  assert.equal(summary.pending, 2);
+  assert.equal(summary.submittable, 1);
+  assert.equal(summary.expired, 1);
+  assert.deepEqual(Array.from(taskSummaryParts(summary)), ["未完成 2", "可处理 1", "已结束 1"]);
+});
+
+test("任务课程目录认证失败后自动登录并重试原请求", async () => {
+  let loads = 0, logins = 0, warms = 0;
+  const { fetchCourseCatalog } = loadAppFunctions(
+    ["isAuthFailure", "fetchWithLoginRetry", "fetchCourseCatalog"],
+    {
+      ...courseCatalogGlobals(),
+      fetchWithFallback: async () => ++loads === 1
+        ? { text: "passport2 用户登录", ok: false, status: 401 }
+        : { text: "course-list 课程", ok: true, status: 200 },
+      ensureLoggedIn: async () => { logins++; },
+      warmChaoxing: async () => { warms++; }
+    }
+  );
+  const catalog = await fetchCourseCatalog({ tolerateErrors: false });
+  assert.equal(loads, 2);
+  assert.equal(logins, 1);
+  assert.equal(warms, 0);
+  assert.equal(catalog.courses.length, 1);
+  assert.equal(catalog.courses[0].courseId, "course-1");
+  assert.equal(catalog.names["course-1_class-1"], "模拟课程");
+});
+
+test("逐课任务列表认证失败后自动登录并重试原请求", async () => {
+  let loads = 0, logins = 0, warms = 0;
+  const { fetchTasksForCourse } = loadAppFunctions(
+    ["cxUrl", "isAuthFailure", "fetchWithLoginRetry", "fetchTasksForCourse"],
+    {
+      fetchWithFallback: async () => ++loads === 1
+        ? { text: "passport2 用户登录", ok: false, status: 403 }
+        : { text: JSON.stringify({ result: 1, data: { activeList: [] } }), ok: true, status: 200 },
+      ensureLoggedIn: async () => { logins++; },
+      warmChaoxing: async () => { warms++; },
+      parseActiveTasks: (data, courseId, clazzId) => [{ courseId, clazzId, taskId: "task-1" }],
+      log: () => {}
+    },
+    'const TASK_FID = "405";\n' +
+    'const TASK_LIST_URL = "https://mobilelearn.chaoxing.test/list";\n' +
+    'const SIGNIN_PAGE = "https://mobilelearn.chaoxing.test/signin";'
+  );
+  const items = await fetchTasksForCourse("course-1", "class-1");
+  assert.equal(loads, 2);
+  assert.equal(logins, 1);
+  assert.equal(warms, 0);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].courseId, "course-1");
+  assert.equal(items[0].clazzId, "class-1");
+});
+
+test("作业与任务同时失效时保存凭据登录只执行一次", async () => {
+  const calls = { work: 0, catalog: 0 };
+  let savedReads = 0, loginCalls = 0, warmCalls = 0;
+  let releaseLogin;
+  const loginGate = new Promise(resolve => { releaseLogin = resolve; });
+  const { fetchStuWork, fetchCourseCatalog } = loadAppFunctions(
+    ["isAuthFailure", "fetchWithLoginRetry", "fetchStuWork", "fetchCourseCatalog", "ensureLoggedIn"],
+    {
+      ...courseCatalogGlobals(),
+      fetchWithFallback: async url => {
+        const kind = url.includes("/work/stu-work") ? "work" : "catalog";
+        calls[kind]++;
+        return calls[kind] === 1
+          ? { text: "passport2 用户登录", ok: false, status: 401 }
+          : { text: kind === "work" ? "task-work goTask" : "course-list 课程", ok: true, status: 200 };
+      },
+      readSavedLogin: async () => { savedReads++; return { simulated: true }; },
+      cxLogin: async () => { loginCalls++; await loginGate; },
+      warmChaoxing: async () => { warmCalls++; },
+      track: () => {}
+    },
+    "let autoLoginTried = false;\nlet autoLoginOk = false;\nlet loginInflight = null;\n" +
+    "const diagnosedCxErrors = new WeakSet();"
+  );
+  const pending = Promise.all([fetchStuWork(), fetchCourseCatalog({ tolerateErrors: false })]);
+  await new Promise(resolve => setImmediate(resolve));
+  const concurrentLoginCalls = loginCalls;
+  releaseLogin();
+  const [workHtml, catalog] = await pending;
+  assert.equal(concurrentLoginCalls, 1);
+  assert.equal(savedReads, 1);
+  assert.deepEqual(calls, { work: 2, catalog: 2 });
+  assert.equal(warmCalls, 0);
+  assert.equal(workHtml, "task-work goTask");
+  assert.equal(catalog.courses.length, 1);
+});
+
+test("共用认证重试保留二次失败后的页面预热回退", async () => {
+  let loads = 0, logins = 0, warms = 0;
+  const { fetchWithLoginRetry } = loadAppFunctions(
+    ["isAuthFailure", "fetchWithLoginRetry"],
+    {
+      ensureLoggedIn: async () => { logins++; },
+      warmChaoxing: async () => { warms++; }
+    }
+  );
+  const result = await fetchWithLoginRetry(async () => {
+    loads++;
+    return loads <= 2
+      ? { text: "passport2 用户登录", ok: false, status: 401 }
+      : { text: "ok", ok: true, status: 200 };
+  }, "https://example.test/warm");
+  assert.equal(result.ok, true);
+  assert.equal(loads, 3);
+  assert.equal(logins, 1);
+  assert.equal(warms, 1);
+});
+
+test("认证重试失败保留强制与静默刷新的错误语义", async () => {
+  const P = { inflight: null, flags: {}, loaded: true, label: "任务" };
+  const failures = [];
+  let loginCalls = 0, loadCalls = 0;
+  const { createEnsure, fetchWithLoginRetry } = loadAppFunctions(
+    ["isAuthFailure", "fetchWithLoginRetry", "createEnsure"],
+    {
+      PIPELINES: { task: P },
+      readCache: () => null, isCacheFresh: () => false,
+      ensureLoggedIn: async () => {
+        loginCalls++;
+        const error = new Error("模拟登录失效");
+        error.name = "NeedLoginError";
+        throw error;
+      },
+      handleLoginFailure: async (error, options) => { failures.push({ error, options }); return true; },
+      setRefreshPill: () => {}, setLoadingFor: () => {}, hideError: () => {}, log: () => {}
+    }
+  );
+  const ensure = createEnsure("task", {
+    fetchAndApply: () => fetchWithLoginRetry(async () => {
+      loadCalls++;
+      return { text: "passport2 用户登录", ok: false, status: 401 };
+    })
+  });
+  await ensure({ force: true });
+  await ensure({ silent: true });
+  assert.equal(loginCalls, 2);
+  assert.equal(loadCalls, 2);
+  assert.equal(failures.length, 2);
+  assert.equal(failures[0].options.silent, false);
+  assert.equal(failures[0].options.treatAsForce, true);
+  assert.equal(failures[1].options.silent, true);
+  assert.equal(failures[1].options.treatAsForce, false);
+  assert.ok(failures.every(failure => failure.options.loaded && failure.options.label === "任务"));
+  assert.equal(P.inflight, null);
+  assert.equal(P.flags.silent, false);
+  assert.equal(P.flags.force, false);
 });
 
 test("讨论状态读取跨页并检查置顶回复", async () => {
@@ -432,4 +648,17 @@ test("buildAllExamDesktopMaps 复用签名覆盖考试状态与入口字段", as
 
   const expired = await buildAllExamDesktopMaps([{ ...base, expired: true }], prevMaps, { reuse: true, prevItems: [{ ...base }] });
   assert.deepEqual(Object.keys(expired[key]), []);
+});
+
+test("介绍页披露全部清单权限且两页一致说明网络诊断用途", () => {
+  const manifest = JSON.parse(fs.readFileSync(require.resolve("./manifest.json"), "utf8"));
+  const intro = fs.readFileSync(require.resolve("./site/extension.html"), "utf8");
+  const privacy = fs.readFileSync(require.resolve("./site/privacy.html"), "utf8");
+  for (const permission of manifest.permissions) {
+    const marker = `<code>${permission}</code>`;
+    assert.ok(intro.includes(marker), `介绍页遗漏权限 ${permission}`);
+  }
+  const usage = /webRequest<\/code>.*当前扩展页发出的学习通请求的网络失败原因/;
+  assert.match(intro, usage);
+  assert.match(privacy, usage);
 });

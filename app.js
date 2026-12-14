@@ -392,6 +392,20 @@ async function fetchWithFallback(url, options = {}, loginDetect, label = url) {
   return { text: t, ok, status: r.status };
 }
 
+// 作业、考试与任务共用认证重试：先用保存凭据登录，仍失败时再按需顶级导航补 cookie。
+async function fetchWithLoginRetry(load, warmUrl = "") {
+  let result = await load();
+  if (!result.ok && isAuthFailure(result.text, result.status)) {
+    await ensureLoggedIn();
+    result = await load();
+  }
+  if (warmUrl && !result.ok && isAuthFailure(result.text, result.status)) {
+    await warmChaoxing(warmUrl);
+    result = await load();
+  }
+  return result;
+}
+
 // ============ 登录（passport2 / fanyalogin） ============
 
 class NeedLoginError extends Error {
@@ -772,19 +786,12 @@ async function fetchStuWork() {
   // 触发不必要的自动登录乃至弹登录卡。taskrefId/workRelationId 来自列表项 data 属性（见 parseWorks），
   // task-work 是条目图标文件名，goTask 与电脑版作业集合页同款骨架标记（见 work/list 的 loginDetect）。
   // 登录页（passport2）不含这些特征，只有连骨架都不在时才判为登录页。
+  const workUrl = "https://mooc1-api.chaoxing.com/work/stu-work";
   const load = () => fetchWithFallback(
-    "https://mooc1-api.chaoxing.com/work/stu-work",
+    workUrl,
     {}, t => !(/taskrefId|workRelationId|task-work|goTask/.test(t)), "作业聚合页 stu-work"
   );
-  let { text, ok, status } = await load();
-  if (!ok && isAuthFailure(text, status)) {
-    await ensureLoggedIn();
-    ({ text, ok, status } = await load());
-  }
-  if (!ok && isAuthFailure(text, status)) {
-    await warmChaoxing("https://mooc1-api.chaoxing.com/work/stu-work");
-    ({ text, ok, status } = await load());
-  }
+  const { text, ok, status } = await fetchWithLoginRetry(load, workUrl);
   if (!ok) {
     if (isAuthFailure(text, status)) {
       throw new NeedLoginError("登录后仍无法读取作业，可点「打开学习通登录页」完成验证后再刷新。");
@@ -876,19 +883,12 @@ function parseExams(html) {
 
 // 拉手机版考试聚合页。任何失败都保留已有数据与缓存，只有认证失败才进入登录链路。
 async function fetchExams() {
+  const examUrl = "https://mooc1-api.chaoxing.com/exam-ans/exam/phone/examcode";
   const load = () => fetchWithFallback(
-    "https://mooc1-api.chaoxing.com/exam-ans/exam/phone/examcode",
+    examUrl,
     {}, t => !(/task-exam|ks_list|goTask/.test(t)), "考试聚合页 examcode"
   );
-  let { text, ok, status } = await load();
-  if (!ok && isAuthFailure(text, status)) {
-    await ensureLoggedIn();
-    ({ text, ok, status } = await load());
-  }
-  if (!ok && isAuthFailure(text, status)) {
-    await warmChaoxing("https://mooc1-api.chaoxing.com/exam-ans/exam/phone/examcode");
-    ({ text, ok, status } = await load());
-  }
+  const { text, ok, status } = await fetchWithLoginRetry(load, examUrl);
   if (!ok) {
     log("✗ 考试聚合页加载失败，本次保留已有数据与缓存");
     if (isAuthFailure(text, status)) {
@@ -1091,7 +1091,7 @@ async function getDesktopWorkMap(courseId, clazzId) {
 // 作业链路的课程名允许降级为空；任务链路必须保留真实错误，不能把网络故障当成未登录。
 async function fetchCourseCatalog({ tolerateErrors = true } = {}) {
   try {
-    const { text: html, ok, status } = await fetchWithFallback(
+    const load = () => fetchWithFallback(
       "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata",
       {
         method: "POST",
@@ -1104,6 +1104,7 @@ async function fetchCourseCatalog({ tolerateErrors = true } = {}) {
       t => !(/course-list|courseName|课程/.test(t)),
       "课程列表 courselistdata"
     );
+    const { text: html, ok, status } = await fetchWithLoginRetry(load);
     if (!ok) {
       if (!tolerateErrors) {
         if (isAuthFailure(html, status)) throw new NeedLoginError("登录后仍无法读取课程列表。");
@@ -1251,7 +1252,7 @@ async function fetchTasksForCourse(courseId, clazzId) {
     },
     "任务列表 activelist " + courseId
   );
-  const { text, ok, status } = await load();
+  const { text, ok, status } = await fetchWithLoginRetry(load, SIGNIN_PAGE);
   if (!ok) {
     const err = new Error("任务列表 status=" + status);
     if (status === 401 || status === 403 || /passport|登录/.test(text.slice(0, 400))) {
@@ -1432,21 +1433,9 @@ async function buildAllTasks(courses) {
   const items = [];
   let failed = 0;
   let loginErr = null;
-  let warmed = false;
   for (const c of courses) {
     try {
-      let list;
-      try {
-        list = await fetchTasksForCourse(c.courseId, c.clazzId);
-      } catch (e) {
-        if (!warmed && isNeedLogin(e)) {
-          warmed = true;
-          await warmChaoxing(SIGNIN_PAGE);
-          list = await fetchTasksForCourse(c.courseId, c.clazzId);
-        } else {
-          throw e;
-        }
-      }
+      const list = await fetchTasksForCourse(c.courseId, c.clazzId);
       items.push(...list);
       log("课程", c.courseId, "任务", list.length, "个（有效", list.filter(t => !t.expired).length, "）");
     } catch (e) {
@@ -1894,6 +1883,10 @@ function summarizeItems(list) {
   return { pending, submittable, expired };
 }
 
+function taskSummaryParts(summary) {
+  return [`未完成 ${summary.pending}`, `可处理 ${summary.submittable}`, `已结束 ${summary.expired}`];
+}
+
 function setNavBadge(id, count, muted, title) {
   const node = $("#" + id);
   if (!node) return;
@@ -2076,7 +2069,7 @@ function renderList({ kind, kindLabel, items, onlyPending, onlySubmittable, cour
     list = list.filter(it => hiddenStore.has(kind, it));
   } else {
     list = list.filter(it => !hiddenStore.has(kind, it));
-    if (onlyPending) list = list.filter(it => statusClass(it.status) !== "done");
+    if (onlyPending) list = list.filter(it => isPendingItem(it));
     if (onlySubmittable) list = list.filter(it => isActionableItem(it));
   }
   list = applyQueryAndCourse(list, courseNameMap);
@@ -3187,7 +3180,7 @@ function render(opts = {}) {
     const visible = PIPELINES.task.items.filter(t => !hiddenStore.has("task", t));
     const shown = renderTasks(PIPELINES.task.items, onlyPending, onlySubmittable, taskNameMap, sortMode, { context: "task" });
     const s = summarizeItems(visible);
-    const parts = [`进行中 ${s.pending}`, `未过期 ${s.submittable}`, `已结束 ${s.expired}`];
+    const parts = taskSummaryParts(s);
     if (hiddenStore.size("task")) parts.push(`已隐藏 ${hiddenStore.size("task")}`);
     if (shown.length !== visible.length) parts.push(`显示 ${shown.length}`);
     setStatus(parts.join(" · "));
