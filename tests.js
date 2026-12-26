@@ -238,6 +238,58 @@ test("renderList 实际筛选路径统一使用个人完成状态", () => {
   }
 });
 
+function loadHiddenStore(storage) {
+  const source = appSource.slice(appSource.indexOf("const HIDDEN_KEY ="), appSource.indexOf('window.addEventListener("storage"'));
+  const context = vm.createContext({
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    log() {}, track() {},
+    PIPELINES: Object.fromEntries(["work", "chapter", "exam", "task"].map(kind => [kind, { label: kind }]))
+  });
+  const helpers = ["readJsonStorage", "writeJsonStorage", "itemCourseKey"].map(appFunctionSource).join("\n");
+  return vm.runInContext(helpers + "\n" + source + "\nhiddenStore", context);
+}
+
+test("整课隐藏跨页签、跨刷新生效，保留同课程其他班及单独隐藏的作业", () => {
+  const storage = new Map([["chaoxing.hiddenItems.v2", JSON.stringify({ work: ["10_20_old"] })]]);
+  const store = loadHiddenStore(storage);
+  const course = { courseId: "10", clazzId: "20" };
+  const old = { ...course, workId: "old" };
+  assert.equal(store.hasItem("work", old), true);
+  assert.equal(store.hideCourse({ courseId: "10" }, "缺少班级"), false);
+  assert.equal(store.hideCourse({ ...course, cpi: "private", rawUrl: "private" }, "测试课"), true);
+  assert.equal(store.hideCourse(course, "测试课"), false);
+  assert.equal(store.size(), 2);
+  assert.equal(store.size("work"), 1);
+  const reloaded = loadHiddenStore(storage);
+  assert.deepEqual({ ...reloaded.courses()[0] }, { ...course, course: "测试课" });
+  for (const kind of ["work", "chapter", "exam", "task"]) {
+    const future = { ...course, workId: "new" };
+    assert.equal(reloaded.has(kind, future), true);
+    assert.equal(reloaded.hasItem(kind, future), false);
+    assert.equal(reloaded.has(kind, { ...future, clazzId: "21" }), false);
+  }
+  assert.equal(reloaded.restoreCourse("10_20"), true);
+  assert.equal(store.reload(), true);
+  assert.equal(store.has("work", old), true);
+  assert.equal(store.has("work", { ...course, workId: "new" }), false);
+  assert.equal(store.size(), 1);
+});
+
+test("仅隐藏课程时无需加载条目，整课恢复不删除单项记录", () => {
+  const storage = new Map();
+  const hiddenStore = loadHiddenStore(storage);
+  const { tabKinds } = loadAppFunctions(["tabKinds"], { hiddenStore, KINDS: ["work", "chapter", "exam", "task"] });
+  const item = { courseId: "1", clazzId: "2", workId: "7" };
+  hiddenStore.hideCourse(item, "课程");
+  hiddenStore.hideCourse({ ...item, clazzId: "3" }, "课程");
+  assert.equal(tabKinds("hidden").length, 0);
+  hiddenStore.hide("work", item);
+  assert.deepEqual(Array.from(tabKinds("hidden")), ["work"]);
+  assert.equal(hiddenStore.restoreAllCourses(), true);
+  assert.equal(loadHiddenStore(storage).size(), 1);
+  assert.equal(hiddenStore.hasItem("work", item), true);
+});
+
 test("任务状态栏区分未完成、可处理与活动结束", () => {
   const { summarizeItems, taskSummaryParts } = loadAppFunctions([
     "statusClass", "isPendingItem", "isSubmittableItem", "isActionableItem", "summarizeItems", "taskSummaryParts"

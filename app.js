@@ -1606,7 +1606,7 @@ async function openDiscussTask(item) {
   }
 }
 
-// ============ 隐藏记录（作业 / 考试，localStorage 持久化） ============
+// ============ 隐藏记录（课程和单条记录分别持久化） ============
 
 // MV3 扩展页面同源可用 localStorage，因此无需新增 storage 权限、不改 manifest.json。
 // v2 用 courseId_clazzId_itemId，避免跨课撞 ID 时藏一个带掉另一个。
@@ -1642,6 +1642,17 @@ function toIdSet(arr) {
 // 读写均包 try/catch：解析失败或存储不可用时降级为内存态，不阻塞列表渲染。
 const hiddenStore = (() => {
   const state = Object.fromEntries(KINDS.map(kind => [kind, new Set()]));
+  const courses = new Map();
+
+  function load(obj) {
+    for (const k of KINDS) state[k] = toIdSet(obj[k]);
+    courses.clear();
+    // 老版本只有条目集合。保留课程名，未加载任何列表时也能恢复整门课。
+    for (const entry of Array.isArray(obj.courses) ? obj.courses : []) {
+      if (!entry?.courseId || !entry.clazzId || typeof entry.course !== "string") continue;
+      courses.set(itemCourseKey(entry), entry);
+    }
+  }
 
   try {
     const raw = localStorage.getItem(HIDDEN_KEY);
@@ -1656,9 +1667,7 @@ const hiddenStore = (() => {
           return false;
         }
       });
-      if (obj) {
-        for (const k of KINDS) state[k] = toIdSet(obj[k]);
-      }
+      if (obj) load(obj);
     } else {
       let migrated = false;
       const v1raw = localStorage.getItem(HIDDEN_LEGACY_V1_KEY);
@@ -1687,7 +1696,7 @@ const hiddenStore = (() => {
   }
 
   function persist() {
-    const payload = {};
+    const payload = { courses: [...courses.values()] };
     for (const k of KINDS) payload[k] = [...state[k]];
     writeJsonStorage(HIDDEN_KEY, payload, { label: "隐藏记录写入失败（本次会话仍生效）" });
   }
@@ -1705,16 +1714,37 @@ const hiddenStore = (() => {
   }
 
   return {
-    has: match,
-    // 不传 kind 时返回隐藏总数
-    size: kind => (kind ? (state[kind] ? state[kind].size : 0) : KINDS.reduce((n, k) => n + state[k].size, 0)),
+    has: (kind, item) => courses.has(itemCourseKey(item)) || match(kind, item),
+    hasItem: match,
+    hasCourse: key => courses.has(key),
+    courses: () => [...courses.values()],
+    hideCourse({ courseId, clazzId }, name) {
+      const key = itemCourseKey({ courseId, clazzId });
+      if (!courseId || !clazzId || courses.has(key)) return false;
+      courses.set(key, { courseId, clazzId, course: name });
+      persist();
+      return true;
+    },
+    restoreCourse(key) {
+      if (!courses.delete(key)) return false;
+      persist();
+      return true;
+    },
+    restoreAllCourses() {
+      if (!courses.size) return false;
+      courses.clear();
+      persist();
+      return true;
+    },
+    // 整门课只计一次，不把课程下的每条作业算进隐藏记录。
+    size: kind => (kind ? (state[kind]?.size || 0) : KINDS.reduce((n, k) => n + state[k].size, courses.size)),
     list: kind => (state[kind] ? [...state[kind]] : []),
     reload() {
       const obj = readJsonStorage(HIDDEN_KEY, {
         validate: o => !!(o && typeof o === "object" && !Array.isArray(o))
       });
       if (!obj) return false;
-      for (const k of KINDS) state[k] = toIdSet(obj[k]);
+      load(obj);
       return true;
     },
     prune(kind, items) {
@@ -1948,6 +1978,11 @@ let courseSelectSig = null; // 上次构建的课程下拉签名，未变化时�
 function syncCourseSelect(items, courseNameMap) {
   const sel = $("#courseSelect");
   if (!sel) return;
+  if (activeTab !== "hidden" && hiddenStore.hasCourse(preferredCourseKey || sel.value)) {
+    preferredCourseKey = "";
+    sel.value = "";
+    writeUiPrefs();
+  }
   const prev = preferredCourseKey || sel.value;
   const courses = uniqueCourses(items, courseNameMap);
   // 签名 = 当前选择 + 课程 key/名序列；一致说明选项集与选中值都未变，无需 replaceChildren
@@ -2034,12 +2069,27 @@ function updateNavBadges() {
   setNavBadge("badgeHidden", hiddenTotal, true, "已隐藏 " + hiddenTotal);
 }
 
-// 封装作业/考试条目的公共控件逻辑（buildWorkList/buildExamList 除变量名、kind、dataset 键名外逐字相同，抽此处复用）：
+function courseMenuItem(item, name) {
+  if (!item.courseId || !item.clazzId) return null;
+  const key = itemCourseKey(item);
+  if (hiddenStore.hasCourse(key)) {
+    return { text: "恢复整个课程", onClick: () => { if (hiddenStore.restoreCourse(key)) render(); } };
+  }
+  return { text: "隐藏整个课程", onClick: () => { if (hiddenStore.hideCourse(item, name)) render(); } };
+}
+
+function showCourseMenu(event, item, name) {
+  const action = courseMenuItem(item, name);
+  if (!action) return;
+  event.preventDefault();
+  event.stopPropagation();
+  showContextMenu(event.clientX, event.clientY, [action]);
+}
+
+// 条目与课程各自有独立的隐藏开关。
 // - hidden 视图（isHiddenView 为 true）：向 children 末位追加「恢复」按钮，并绑定其点击（恢复后重渲染）；
 //   li 附加 hidden-item 类。
-// - 右键菜单：hidden 视图为「取消隐藏」，普通视图为「隐藏作业/隐藏考试」，操作成功后重渲染。
-// - li 的 class（work-item，附加 expired/hidden-item 修饰）与 dataset（键名由调用方经 idKey 传入）。
-// kind: "work" | "exam"；返回创建好的 li，调用方再绑定各自专属的 click 行为（openWork/openExam）。
+// - 右键菜单附带课程操作，调用方再给条目绑定各自的打开行为。
 function addHiddenControls(item, kind, { children, isHiddenView, idKey }) {
   if (isHiddenView) {
     children.push(el("button", { class: "btn small restore-btn", type: "button", text: "恢复" }));
@@ -2050,11 +2100,14 @@ function addHiddenControls(item, kind, { children, isHiddenView, idKey }) {
     role: "button",
     tabindex: "0"
   }, children);
-  const menuItems = () => [
-    isHiddenView
+  const menuItems = () => {
+    const action = isHiddenView
       ? { text: "取消隐藏", onClick: () => { if (hiddenStore.restore(kind, item)) render(); } }
-      : { text: "隐藏" + PIPELINES[kind].label, onClick: () => { if (hiddenStore.hide(kind, item)) render(); } }
-  ];
+      : { text: "隐藏" + PIPELINES[kind].label, onClick: () => { if (hiddenStore.hide(kind, item)) render(); } };
+    const name = li.querySelector(".work-course") || li.closest(".course-group")?.querySelector(".course-name");
+    const course = name && courseMenuItem(item, name.textContent);
+    return course ? [action, course] : [action];
+  };
   li.addEventListener("contextmenu", ev => {
     ev.preventDefault();
     showContextMenu(ev.clientX, ev.clientY, menuItems());
@@ -2207,7 +2260,7 @@ function renderList({ kind, kindLabel, items, onlyPending, onlySubmittable, cour
   let list = items.slice();
   if (isHiddenView) {
     // 「已隐藏」视图：只保留隐藏集合中的项；「仅看未完成/可提交」在此没有语义，不做过滤
-    list = list.filter(it => hiddenStore.has(kind, it));
+    list = list.filter(it => hiddenStore.hasItem(kind, it));
   } else {
     list = list.filter(it => !hiddenStore.has(kind, it));
     if (onlyPending) list = list.filter(it => isPendingItem(it));
@@ -2227,11 +2280,14 @@ function renderList({ kind, kindLabel, items, onlyPending, onlySubmittable, cour
       ]));
     } else {
       const hiddenCount = hiddenStore.size(kind);
-      if (hiddenCount) {
+      const courseHidden = items.some(it => hiddenStore.hasCourse(itemCourseKey(it)));
+      if (hiddenCount || courseHidden) {
         // 条目被全部隐藏时，引导用户去「已隐藏」页签找回
         content.appendChild(el("div", { class: "empty" }, [
           el("div", { class: "empty-title", text: "没有找到" + kindLabel }),
-          el("div", { class: "empty-tip", text: `已隐藏 ${hiddenCount} 个${kindLabel}，可在左侧「已隐藏」中查看` })
+          el("div", { class: "empty-tip", text: courseHidden
+            ? "部分课程已隐藏，可在「已隐藏」中恢复课程"
+            : `已隐藏 ${hiddenCount} 个${kindLabel}，可在「已隐藏」中查看` })
         ]));
       } else {
         content.appendChild(el("div", { class: "empty", text: "没有找到" + kindLabel }));
@@ -2281,11 +2337,13 @@ function appendGroupedList(container, list, courseNameMap, mode, opts, hooks) {
     const groups = groupByCourse(list, courseSource);
 
     for (const g of groups.values()) {
+      const name = courseLabel(g.courseId, g.clazzId, g.course, courseNameMap);
       const header = el("div", { class: "course-header" }, [
-        el("span", { class: "course-name", text: courseLabel(g.courseId, g.clazzId, g.course, courseNameMap) }),
+        el("span", { class: "course-name", text: name, title: "右键管理课程" }),
         el("span", { class: "course-count", text: countText(g) }),
         el("a", { class: "course-open", href: "#", text: openLinkText })
       ]);
+      header.addEventListener("contextmenu", e => showCourseMenu(e, g, name));
       header.querySelector(".course-open").addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -2386,16 +2444,36 @@ function appendExamBody(container, list, courseNameMap, examDesktopMaps, mode, o
   });
 }
 
-// 「已隐藏」页签：分「已隐藏作业」「已隐藏考试」两块展示，均支持右键与「恢复」按钮取消隐藏
+function appendHiddenCourses(container, courses, names) {
+  for (const item of courses) {
+    const name = courseLabel(item.courseId, item.clazzId, item.course, names);
+    const restore = el("button", { class: "btn small restore-btn", type: "button", text: "恢复课程" });
+    const row = el("div", { class: "course-header" }, [
+      el("span", { class: "course-name", text: name }),
+      el("span", { class: "course-count", text: "班级 " + item.clazzId }),
+      restore
+    ]);
+    restore.addEventListener("click", () => {
+      if (hiddenStore.restoreCourse(itemCourseKey(item))) render();
+    });
+    row.addEventListener("contextmenu", e => showCourseMenu(e, item, name));
+    container.appendChild(row);
+  }
+}
+
+// 整课隐藏不展开成条目。原先单独隐藏的条目仍可独立管理。
 function renderHidden(courseNameMap, examDesktopMaps, mode) {
   const content = $("#content");
   content.innerHTML = "";
 
-  const hiddenChapters = applyQueryAndCourse(PIPELINES.chapter.items.filter(it => hiddenStore.has("chapter", it)), chapterNameMap);
-  const hiddenWorks = applyQueryAndCourse(PIPELINES.work.items.filter(w => hiddenStore.has("work", w)), courseNameMap);
-  const hiddenExams = applyQueryAndCourse(PIPELINES.exam.items.filter(e => hiddenStore.has("exam", e)), courseNameMap);
-  const hiddenTasks = applyQueryAndCourse(PIPELINES.task.items.filter(t => hiddenStore.has("task", t)), taskNameMap);
-  const total = hiddenWorks.length + hiddenChapters.length + hiddenExams.length + hiddenTasks.length;
+  const hiddenCourses = applyQueryAndCourse(hiddenStore.courses(), courseNameMap);
+  const hiddenItems = (kind, names) => applyQueryAndCourse(
+    PIPELINES[kind].items.filter(it => hiddenStore.hasItem(kind, it)), names);
+  const hiddenChapters = hiddenItems("chapter", chapterNameMap);
+  const hiddenWorks = hiddenItems("work", courseNameMap);
+  const hiddenExams = hiddenItems("exam", courseNameMap);
+  const hiddenTasks = hiddenItems("task", taskNameMap);
+  const total = hiddenCourses.length + hiddenWorks.length + hiddenChapters.length + hiddenExams.length + hiddenTasks.length;
   log("渲染已隐藏列表:", total, "项, 排序", mode);
 
   if (!total) {
@@ -2405,7 +2483,7 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
       // 空态引导：告知用户隐藏入口
       content.appendChild(el("div", { class: "empty" }, [
         el("div", { class: "empty-title", text: "暂无已隐藏的条目" }),
-        el("div", { class: "empty-tip", text: "右键条目可以将其隐藏" })
+        el("div", { class: "empty-tip", text: "右键课程名或条目可以将其隐藏" })
       ]));
     }
     return 0;
@@ -2413,40 +2491,38 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
 
   const sections = [
     {
+      label: "已隐藏课程",
+      count: hiddenCourses.length,
+      build: c => appendHiddenCourses(c, hiddenCourses, courseNameMap)
+    },
+    {
       label: "已隐藏作业",
-      tip: "右键作业可以将其隐藏",
       count: hiddenWorks.length,
       build: c => appendWorkBody(c, hiddenWorks, courseNameMap, mode, { context: "hidden", flatHeader: false })
     },
     {
       label: "已隐藏章节作业",
-      tip: "右键章节作业可以将其隐藏",
       count: hiddenChapters.length,
       build: c => appendChapterBody(c, hiddenChapters, chapterNameMap, { context: "hidden" })
     },
     {
       label: "已隐藏考试",
-      tip: "右键考试可以将其隐藏",
       count: hiddenExams.length,
       build: c => appendExamBody(c, hiddenExams, courseNameMap, examDesktopMaps, mode, { context: "hidden", flatHeader: false })
     },
     {
       label: "已隐藏任务",
-      tip: "右键任务可以将其隐藏",
       count: hiddenTasks.length,
       build: c => appendTaskBody(c, hiddenTasks, taskNameMap, mode, { context: "hidden", flatHeader: false })
     }
   ];
 
   for (const s of sections) {
+    if (!s.count) continue;
     content.appendChild(el("div", { class: "hidden-section-title" }, [
       el("span", { class: "hidden-section-name", text: s.label }),
       el("span", { class: "hidden-section-count", text: `${s.count} 项` })
     ]));
-    if (s.count === 0) {
-      content.appendChild(el("div", { class: "hidden-section-tip", text: "暂无 · " + s.tip }));
-      continue;
-    }
     s.build(content);
   }
   return total;
@@ -3338,7 +3414,9 @@ function render(opts = {}) {
   const hiddenExamCount = hiddenStore.size("exam");
   const courseItems = KINDS.flatMap(k => PIPELINES[k].items);
   const courseNames = Object.assign({}, courseNameMap, taskNameMap, chapterNameMap);
-  syncCourseSelect(courseItems, courseNames);
+  syncCourseSelect(activeTab === "hidden"
+    ? hiddenStore.courses().concat(courseItems)
+    : courseItems.filter(it => !hiddenStore.hasCourse(itemCourseKey(it))), courseNames);
   if (isChapter) {
     const onlyJobs = $("#onlyChapterJobs").checked;
     const items = PIPELINES.chapter.items.filter(it => !onlyJobs || it.typeLabel === "任务点");
@@ -3375,8 +3453,9 @@ function render(opts = {}) {
     if (PIPELINES.work.loaded) rehydrateItems(PIPELINES.work.items);
     if (PIPELINES.exam.loaded) rehydrateItems(PIPELINES.exam.items);
     if (PIPELINES.task.loaded) rehydrateItems(PIPELINES.task.items);
-    const shown = renderHidden(courseNameMap, examDesktopMaps, sortMode);
+    const shown = renderHidden(courseNames, examDesktopMaps, sortMode);
     const counts = KINDS.map(k => PIPELINES[k].label + " " + hiddenStore.size(k));
+    counts.unshift("课程 " + hiddenStore.courses().length);
     if (shown !== hiddenStore.size()) counts.push(`显示 ${shown}`);
     setStatus("已隐藏 · " + counts.join(" · "));
   } else {
@@ -3428,7 +3507,7 @@ function showError(msg) {
 function hideError() { $("#error").style.display = "none"; }
 
 function restoreAllHidden() {
-  let changed = false;
+  let changed = hiddenStore.restoreAllCourses();
   for (const kind of KINDS) {
     for (const item of PIPELINES[kind].items) {
       if (hiddenStore.restore(kind, item)) changed = true;
@@ -3456,6 +3535,12 @@ $("#onlyChapterJobs").addEventListener("change", persistAndRender);
 $("#onlyPending").addEventListener("change", persistAndRender);
 $("#onlySubmittable").addEventListener("change", persistAndRender);
 $("#sortSelect").addEventListener("change", persistAndRender);
+$("#courseSelect").addEventListener("contextmenu", e => {
+  const option = e.target.closest("option") || e.currentTarget.selectedOptions[0];
+  if (!option?.value) return;
+  const [courseId, clazzId] = option.value.split("_");
+  showCourseMenu(e, { courseId, clazzId }, option.textContent);
+});
 $("#courseSelect").addEventListener("change", () => {
   preferredCourseKey = $("#courseSelect").value;
   persistAndRender();
