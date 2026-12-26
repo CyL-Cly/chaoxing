@@ -583,7 +583,7 @@ aside nav ul li button.tab .tab-label {
 }
 
 /* ---------- Status ---------- */
-/* 注意：status / error 不能带 z-index —— 它们与 .container（z-index:1）同为根层叠上下文的
+/* 注意：status 不能带 z-index —— 它与 .container（z-index:1）同为根层叠上下文的
    兄弟、且在 DOM 中靠后，一旦有 z-index 就会整个盖在 container 之上，
    把手机端底部胶囊 dock 和左下角主题圆钮的触摸全部拦截（fixed 元素被包含在
    container 的层叠上下文里，z-index 再高也压不过后来的兄弟）。 */
@@ -594,9 +594,9 @@ aside nav ul li button.tab .tab-label {
     color: var(--text-muted);
 }
 
-.error {
+.main-area > .error {
     position: relative;
-    margin: 0 28px 12px;
+    margin: 16px 16px 0;
     padding: 14px 16px;
     color: var(--danger);
     background: var(--danger-soft);
@@ -703,9 +703,20 @@ aside nav ul li button.tab .tab-label {
 
 .login-actions {
     display: flex;
-    justify-content: space-between;
+    justify-content: flex-end;
+    flex-wrap: wrap;
     gap: 8px;
     margin-top: 12px;
+}
+
+.web-login {
+    margin: -6px 0 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--line);
+}
+
+.web-login .btn {
+    flex: 1 0 auto;
 }
 
 /* ---------- Course groups ---------- */

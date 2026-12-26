@@ -40,6 +40,7 @@
     </aside>
 
     <main id="main" class="main-area">
+      <div id="error" class="error" role="status" hidden></div>
       <!-- 右侧内容区唯一的滚动容器：遮罩与刷新胶囊都以 #main 为定位基准，只覆盖这一块 -->
       <div class="main-scroll">
         <!-- 作业 / 考试 tab：工具条 + 动态列表 -->
@@ -99,7 +100,13 @@
       <div id="loginCard" class="login-overlay" role="dialog" aria-labelledby="loginTitle" style="display:none">
         <form id="loginForm" class="login-panel" autocomplete="on">
           <h2 id="loginTitle" class="login-title">登录学习通</h2>
-          <p class="login-hint">不想在此输入账号密码？可点下方「打开学习通登录页」自行登录，扩展只复用浏览器已有的登录状态，不会接触你的密码。<br />若在此填写并勾选记住，凭据会加密保存在本机扩展页，只用于自动登录学习通，不会上传。</p>
+          <p class="login-hint">可在学习通网页扫码或完成验证，返回这里后点击「我已登录，刷新」。</p>
+          <div class="login-actions web-login">
+            <button id="loginOpenPage" class="btn" type="button">打开学习通登录页</button>
+            <button id="loginRefresh" class="btn" type="button">我已登录，刷新</button>
+          </div>
+          <div id="loginError" class="login-error" role="alert" style="display:none"></div>
+          <p class="login-hint">也可以直接使用手机号登录。勾选「记住并自动登录」后，凭据将加密保存在本机，仅用于登录学习通。</p>
           <label class="login-field">手机号
             <input id="loginPhone" class="login-input" type="tel" name="username" inputmode="tel" maxlength="20" autocomplete="username" spellcheck="false" />
           </label>
@@ -107,10 +114,8 @@
             <input id="loginPassword" class="login-input" type="password" name="password" maxlength="64" autocomplete="current-password" />
           </label>
           <label class="filter login-remember"><input type="checkbox" id="loginRemember" />记住并自动登录</label>
-          <div id="loginError" class="login-error" role="alert" style="display:none"></div>
           <button id="loginSubmit" class="control-button primary-btn login-submit" type="submit">登录</button>
           <div class="login-actions">
-            <button id="loginOpenPage" class="btn small" type="button">打开学习通登录页</button>
             <button id="loginClear" class="btn small" type="button">清除保存</button>
           </div>
         </form>
@@ -119,8 +124,6 @@
   </div>
 
   <div id="status" class="status">加载中…</div>
-
-  <div id="error" class="error" style="display:none;"></div>
 
   <!-- 首次打开的欢迎协议门禁：未同意前拦住整个页面；已同意（allow）不再弹出 -->
   <div id="agreementOverlay" class="agreement-overlay" role="dialog" aria-modal="true" aria-labelledby="agreementTitle" hidden>

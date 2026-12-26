@@ -363,19 +363,19 @@ test("章节分页按课程学生标识读取全部测验，支持登录重试�
     {
       log() {},
       ensureLoggedIn: async () => { logins++; },
-      cxFetch: async url => {
+      cxFetch: async (url, options, consume) => {
         const params = new URL(url).searchParams;
         assert.equal(params.get("cpi"), "30");
         assert.equal(params.get("status"), "0");
         assert.equal(params.get("pEnc"), "");
-        if (++calls === 1) return { ok: false, status: 401, text: async () => "用户登录" };
+        if (++calls === 1) return consume({ ok: false, status: 401, text: async () => "用户登录" });
         const page = Number(params.get("page"));
         const pageInfo = { totalPage: Math.ceil(count / 16), totalResult: count, currentPageNo: count ? page : 0 };
         const results = count ? [{ identif: 1 }] : [];
         for (let n = (page - 1) * 16; n < Math.min(page * 16, count); n++) {
           if (!incomplete || page === 1) results.push({ ...chapterRow, workId: n });
         }
-        return { ok: true, status: 200, text: async () => JSON.stringify({ status: true, data: { pageInfo, results } }) };
+        return consume({ ok: true, status: 200, text: async () => JSON.stringify({ status: true, data: { pageInfo, results } }) });
       }
     },
     'const CHAPTER_BASE = "https://stat2-ans.chaoxing.com/stat2/chapter-exam/s/";'
@@ -419,7 +419,7 @@ test("章节跳转保留网页参数，已关闭或缺少跳转信息时打开�
 test("按需加载章节和已隐藏类型，整批失败时不返回残缺章节列表", async () => {
   const hidden = new Set(["exam"]);
   const { tabKinds, buildAllChapterWorks } = loadAppFunctions(
-    ["tabKinds", "buildAllChapterWorks", "mapTaskStatuses", "isNeedLogin"],
+    ["tabKinds", "buildAllChapterWorks", "mapTaskStatuses", "isNeedLogin", "isFetchNetworkError"],
     {
       KINDS: ["work", "chapter", "exam", "task"],
       hiddenStore: { size: kind => Number(hidden.has(kind)) },
@@ -438,6 +438,158 @@ test("按需加载章节和已隐藏类型，整批失败时不返回残缺章�
   const items = await buildAllChapterWorks([chapterCourse, { ...chapterCourse, courseId: "11" }]);
   assert.deepEqual(Array.from(items), ["10", "11"]);
   await assert.rejects(buildAllChapterWorks([chapterCourse, {}]), /读取不完整/);
+});
+
+function mockListRequests(fetch, online = true) {
+  const reports = [], closed = [];
+  const functions = loadAppFunctions(
+    ["cxFetch", "chaoxingHttpsUrl", "isFetchNetworkError", "requestErrorMessage", "isLoginRedirect",
+      "fetchWithFallback", "fetchWithLoginRetry", "isAuthFailure", "fetchStuWork", "fetchExams",
+      "fetchCourseCatalog", "cxRequestScope", "trackCxNetworkError"],
+    {
+      ...courseCatalogGlobals(), fetch, AbortSignal, Headers, navigator: { onLine: online },
+      location: { href: "https://example.test" }, readTelemetryConsent: () => "allow",
+      setTimeout: (fn, ms) => setTimeout(fn, ms === 400 ? 0 : ms), clearTimeout,
+      observeCxRequests: async () => (url, method) => ({
+        reason: Promise.resolve("connection_reset"), close: () => closed.push(method)
+      }),
+      track: (event, fields) => reports.push(fields.error),
+      parseExams: text => [text]
+    },
+    "let cxRequestObserver; const diagnosedCxErrors = new WeakSet();"
+  );
+  return { ...functions, reports, closed };
+}
+
+test("课程目录只读 POST 断线可重试，沿用原超时和表单，恢复后不报错", async () => {
+  const calls = [];
+  const app = mockListRequests(async (url, options) => {
+    calls.push(options);
+    if (calls.length === 1) throw new TypeError("Failed to fetch");
+    return new Response("course-list");
+  });
+  const catalog = await app.fetchCourseCatalog({ tolerateErrors: false });
+  assert.equal(catalog.courses.length, 1);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].signal, calls[1].signal);
+  assert.equal(calls[0].body, calls[1].body);
+  assert.equal(calls[1].credentials, "include");
+  assert.deepEqual(app.closed, ["POST", "POST"]);
+  assert.deepEqual(app.reports, []);
+});
+
+test("作业和考试分别在正文断线、网关临时错误时重试一次", async () => {
+  let calls = 0;
+  const app = mockListRequests(async () => {
+    switch (++calls) {
+      case 1: return { ok: true, status: 200, text: async () => { throw new TypeError("Failed to fetch"); } };
+      case 2: return new Response("task-work");
+      case 3: return new Response("passport2", { status: 503 });
+      default: return new Response("task-exam");
+    }
+  });
+  assert.equal(await app.fetchStuWork(), "task-work");
+  assert.deepEqual(await app.fetchExams(), ["task-exam"]);
+  assert.equal(calls, 4);
+  assert.deepEqual(app.reports, []);
+});
+
+test("持续网络故障只报最终一次，离线、超时、取消和登录 POST 均不重放", async () => {
+  const failed = new TypeError("Failed to fetch");
+  const app = mockListRequests(async () => { throw failed; });
+  await assert.rejects(app.fetchStuWork(), failed);
+  assert.deepEqual(app.closed, ["GET", "GET"]);
+  assert.deepEqual(app.reports, ["fetch_work_connection_reset"]);
+  await assert.rejects(app.cxFetch("https://passport2.chaoxing.com/fanyalogin", { method: "POST" }), failed);
+  assert.deepEqual(app.closed, ["GET", "GET", "POST"]);
+  const offline = mockListRequests(async () => { throw failed; }, false);
+  await assert.rejects(offline.fetchStuWork(), failed);
+  assert.deepEqual(offline.closed, ["GET"]);
+  assert.match(offline.requestErrorMessage(failed), /离线/);
+  for (const name of ["TimeoutError", "AbortError"]) {
+    const err = new DOMException("cancelled", name);
+    const one = mockListRequests(async () => { throw err; });
+    await assert.rejects(one.fetchStuWork(), err);
+    assert.deepEqual(one.closed, ["GET"]);
+    if (name === "TimeoutError") assert.match(one.requestErrorMessage(err), /超时/);
+    else assert.deepEqual(one.reports, []);
+  }
+});
+
+test("尊重 Retry-After，作业附属目录登录失效不触发账号登录", async () => {
+  const app = mockListRequests(async () => new Response("passport2", {
+    status: 503, headers: { "Retry-After": "30" }
+  }));
+  await assert.rejects(app.fetchStuWork(), /服务暂时不可用/);
+  assert.deepEqual(app.closed, ["GET"]);
+  let logins = 0;
+  const { fetchCourseCatalog } = loadAppFunctions(["fetchCourseCatalog", "isAuthFailure", "fetchWithLoginRetry"], {
+    AbortSignal, log() {}, ensureLoggedIn: async () => { logins++; },
+    fetchWithFallback: async () => ({ ok: false, status: 401, text: "passport2" })
+  });
+  const catalog = await fetchCourseCatalog();
+  assert.equal(catalog.courses.length, 0);
+  assert.equal(catalog.authRequired, true);
+  assert.equal(logins, 0);
+});
+
+test("课程名优先使用目录、作业自带名称，最后只复用相同课程和班级的旧名", () => {
+  const { workCourseNames } = loadAppFunctions(["itemCourseKey", "workCourseNames"]);
+  const items = ["1", "2", "3", "4"].map(clazzId => ({ courseId: "10", clazzId }));
+  items[0].course = items[1].course = "自带名称";
+  const result = workCourseNames(items, { "10_1": "新名称" }, {
+    "10_1": "旧名", "10_2": "旧名", "10_3": "同班", "11_4": "其他课", "10_5": "其他班"
+  });
+  assert.deepEqual({ ...result }, { "10_1": "新名称", "10_2": "自带名称", "10_3": "同班" });
+});
+
+test("确认网页登录时不提交已保存账号，自动登录断网不误判密码失效", async () => {
+  let reads = 0;
+  const failed = new TypeError("Failed to fetch");
+  for (const checkingWebLogin of [true, false]) {
+    const { ensureLoggedIn } = loadAppFunctions(["ensureLoggedIn", "isFetchNetworkError"], {
+      checkingWebLogin, log() {}, readSavedLogin: async () => { reads++; return {}; },
+      cxLogin: async () => { throw failed; }, NeedLoginError: Error
+    }, "let loginInflight = null, autoLoginTried = false, autoLoginOk = false;");
+    await assert.rejects(ensureLoggedIn(), checkingWebLogin ? /网页/ : failed);
+    assert.equal(reads, checkingWebLogin ? 0 : 1);
+  }
+});
+
+test("首次失败隐藏空列表，刷新失败显示旧数据，切换页签不串提示", () => {
+  const nodes = { "#error": {}, "#content": {}, "#loginCard": { style: {} } };
+  const work = { label: "作业", failure: "网络异常", loaded: false };
+  let kind = "work";
+  const { syncLoadErrors } = loadAppFunctions(["syncLoadErrors"], {
+    PIPELINES: { work, exam: {} }, activeTab: "work", tabKinds: () => [kind],
+    $: name => nodes[name], setStatus() {}
+  });
+  syncLoadErrors();
+  assert.equal(nodes["#content"].hidden, true);
+  assert.match(nodes["#error"].textContent, /加载失败/);
+  work.loaded = true;
+  syncLoadErrors();
+  assert.equal(nodes["#content"].hidden, false);
+  assert.match(nodes["#error"].textContent, /仍显示上次的数据/);
+  kind = "exam";
+  syncLoadErrors();
+  assert.equal(nodes["#error"].hidden, true);
+});
+
+test("逐课扫描断线后停止继续请求，向上保留原始网络错误", async () => {
+  const error = new TypeError("Failed to fetch");
+  let calls = 0;
+  const fail = async () => { calls++; throw error; };
+  const { buildAllTasks, buildAllChapterWorks } = loadAppFunctions(
+    ["buildAllTasks", "buildAllChapterWorks", "mapTaskStatuses", "isNeedLogin", "isFetchNetworkError"],
+    { fetchTasksForCourse: fail, fetchChapterWorksForCourse: fail, log() {} }
+  );
+  const courses = Array.from({ length: 8 }, (_, courseId) => ({ courseId }));
+  await assert.rejects(buildAllTasks(courses), err => err === error);
+  assert.equal(calls, 1);
+  calls = 0;
+  await assert.rejects(buildAllChapterWorks(courses), err => err === error);
+  assert.ok(calls > 0 && calls <= 3);
 });
 
 test("逐课任务列表认证失败后自动登录并重试原请求", async () => {
@@ -487,7 +639,7 @@ test("作业与任务同时失效时保存凭据登录只执行一次", async ()
       warmChaoxing: async () => { warmCalls++; },
       track: () => {}
     },
-    "let autoLoginTried = false;\nlet autoLoginOk = false;\nlet loginInflight = null;\n" +
+    "let autoLoginTried = false;\nlet autoLoginOk = false;\nlet loginInflight = null;\nlet checkingWebLogin = false;\n" +
     "const diagnosedCxErrors = new WeakSet();"
   );
   const pending = Promise.all([fetchStuWork(), fetchCourseCatalog({ tolerateErrors: false })]);
@@ -540,7 +692,7 @@ test("认证重试失败保留强制与静默刷新的错误语义", async () =>
         throw error;
       },
       handleLoginFailure: async (error, options) => { failures.push({ error, options }); return true; },
-      setRefreshPill: () => {}, setLoadingFor: () => {}, hideError: () => {}, log: () => {}
+      setRefreshPill: () => {}, setLoadingFor: () => {}, syncLoadErrors: () => {}, log: () => {}
     }
   );
   const ensure = createEnsure("task", {

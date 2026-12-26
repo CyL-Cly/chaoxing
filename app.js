@@ -345,38 +345,56 @@ async function trackCxNetworkError(url, error, attempt) {
   }
 }
 
-async function cxFetch(url, options = {}) {
+// 仅三个可安全重放的列表查询显式启用 retryRead。登录、逐课扫描和链接探测不重放。
+// 两次尝试共享超时预算，读取响应正文时断线也走同一条诊断路径。
+async function cxFetch(url, { retryRead = false, ...options } = {}, consume = response => response) {
   const headers = new Headers(options.headers || {});
   if (!headers.has("accept")) headers.set("accept", "text/html,application/xhtml+xml,*/*;q=0.8");
   const diagnosticUrl = readTelemetryConsent() === "allow" && chaoxingHttpsUrl(url, location.href);
   let target;
-  let attempt;
+  let start;
   if (diagnosticUrl) {
     target = new URL(diagnosticUrl);
     target.hash = "";
     cxRequestObserver ??= observeCxRequests().catch(() => null);
-    const start = await cxRequestObserver;
-    attempt = start?.(target.href, (options.method || "GET").toUpperCase());
+    start = await cxRequestObserver;
   }
   // 默认 30s 超时中止（AbortSignal.timeout 需 Chrome 103+，manifest 未声明更低版本下限）；
   // 调用方自带 signal 时不覆盖。超时抛 TimeoutError，由各调用方的 catch 统一处理。
-  try {
-    return await fetch(url, {
-      ...options,
-      credentials: "include",
-      headers,
-      signal: options.signal ?? AbortSignal.timeout(30000)
-    });
-  } catch (error) {
-    if (target && isFetchNetworkError(error)) {
-      diagnosedCxErrors.add(error);
-      trackCxNetworkError(target, error, attempt).catch(() => {});
-      attempt = null;
+  const signal = options.signal ?? AbortSignal.timeout(30000);
+  const method = (options.method || "GET").toUpperCase();
+  for (let i = 0; ; i++) {
+    let attempt = start?.(target.href, method);
+    const canRetry = () => retryRead && i === 0 && !signal.aborted && navigator.onLine !== false;
+    try {
+      const response = await fetch(url, { ...options, credentials: "include", headers, signal });
+      if (!canRetry() || ![502, 503, 504].includes(response.status) || response.headers.has("Retry-After")) {
+        return await consume(response);
+      }
+      response.body?.cancel().catch(() => {});
+    } catch (error) {
+      if (!canRetry() || !isFetchNetworkError(error) || error.name === "TimeoutError") {
+        if (target && isFetchNetworkError(error)) {
+          diagnosedCxErrors.add(error);
+          trackCxNetworkError(target, error, attempt).catch(() => {});
+          attempt = null;
+        }
+        throw error;
+      }
+    } finally {
+      attempt?.close();
     }
-    throw error;
-  } finally {
-    attempt?.close();
+    log("↻ 列表请求暂时失败，稍后重试一次");
+    await new Promise(resolve => setTimeout(resolve, 400));
+    signal.throwIfAborted();
   }
+}
+
+function requestErrorMessage(error) {
+  if (!isFetchNetworkError(error)) return error.message || String(error);
+  if (navigator.onLine === false) return "当前处于离线状态，请连接网络后重试。";
+  if (error.name === "TimeoutError") return "学习通响应超时，请稍后重试。";
+  return "暂时无法连接学习通，请检查网络或稍后重试。";
 }
 
 function isLoginRedirect(text, loginDetect) {
@@ -385,11 +403,13 @@ function isLoginRedirect(text, loginDetect) {
 }
 
 async function fetchWithFallback(url, options = {}, loginDetect, label = url) {
-  const r = await cxFetch(url, options);
-  const t = await r.text();
-  const ok = r.ok && !isLoginRedirect(t, loginDetect);
-  log(ok ? "✓" : "✗", label, "status=" + r.status, "len=" + t.length, ok ? "" : "（未通过登录检测，可能被重定向登录）");
-  return { text: t, ok, status: r.status };
+  const { text, status, ok: httpOk } = await cxFetch(url, options, async r => ({
+    text: await r.text(), status: r.status, ok: r.ok
+  }));
+  const ok = httpOk && !isLoginRedirect(text, loginDetect);
+  log(ok ? "✓" : "✗", label, "status=" + status, "len=" + text.length);
+  if (options.retryRead && status >= 500) throw new Error("学习通服务暂时不可用（" + status + "），请稍后重试。");
+  return { text, ok, status };
 }
 
 // 作业、考试与任务共用认证重试：先用保存凭据登录，仍失败时再按需顶级导航补 cookie。
@@ -436,6 +456,7 @@ const CX_PASSPORT_PAGE = "https://passport2.chaoxing.com/login?fid=&newversion=t
 let autoLoginTried = false;
 let autoLoginOk = false;
 let loginInflight = null;
+let checkingWebLogin = false;
 let cxAesKeyPromise = null;
 let vaultDbPromise = null;
 let vaultKeyPromise = null;
@@ -657,12 +678,14 @@ function setLoginError(msg) {
   }
   box.style.display = "block";
   box.textContent = msg;
+  if (box.offsetHeight) box.scrollIntoView({ block: "nearest" });
 }
 
-async function showLoginCard(errMsg) {
+async function showLoginCard(kind, errMsg) {
   const card = $("#loginCard");
   if (!card) return;
   const saved = await readSavedLogin();
+  if (!tabKinds(activeTab).includes(kind)) return;
   const phoneEl = $("#loginPhone");
   const passEl = $("#loginPassword");
   const remEl = $("#loginRemember");
@@ -672,8 +695,8 @@ async function showLoginCard(errMsg) {
   const msg = errMsg && errMsg !== "需要登录学习通" ? errMsg : "";
   setLoginError(msg);
   card.style.display = "flex";
-  hideError();
   setStatus("请登录学习通");
+  if (checkingWebLogin) return; // 检查结束后由按钮恢复焦点
   const focusTarget = phoneEl && !phoneEl.value ? phoneEl : passEl;
   if (focusTarget) focusTarget.focus();
 }
@@ -732,6 +755,8 @@ async function cxLogin({ phone, password }) {
 // 仅在判定未登录后调用：有保存账号则静默 POST 一次，否则抛 NeedLoginError。
 // 作业 / 考试并行时共用同一 Promise，避免第二次直接失败。
 async function ensureLoggedIn() {
+  // 用户明确选择复用网页会话时，不要用本机保存的另一个账号覆盖它。
+  if (checkingWebLogin) throw new NeedLoginError("尚未检测到网页登录，请在学习通完成验证后再试。");
   if (loginInflight) return loginInflight;
   loginInflight = (async () => {
     try {
@@ -747,6 +772,10 @@ async function ensureLoggedIn() {
         autoLoginOk = true;
       } catch (e) {
         log("✗ 自动登录失败:", e.message);
+        if (isFetchNetworkError(e)) {
+          autoLoginTried = false;
+          throw e;
+        }
         if (!diagnosedCxErrors.has(e)) track("error", { error: "login_failed" });
         throw new NeedLoginError(e.message, { cause: e });
       }
@@ -757,25 +786,16 @@ async function ensureLoggedIn() {
   return loginInflight;
 }
 
-let silentLoginReminded = false;
-
-async function handleLoginFailure(err, { silent, loaded, treatAsForce, label }) {
-  if (isNeedLogin(err)) {
-    if (silent && loaded && !treatAsForce) {
-      log("✗ 后台刷新" + label + "失败（未登录），保留现有数据:", err.message);
-      // 静默降级不能完全不可见：底部错误条提示登录已失效（非阻断，不弹登录卡）
-      if (!silentLoginReminded) {
-        silentLoginReminded = true;
-        showError("登录已失效，后台刷新" + label + "失败；数据可能已过期，点击「刷新」重新登录。");
-        setStatus("登录已失效");
-      }
-    } else {
-      await showLoginCard(err.message);
-      if (!diagnosedCxErrors.has(err.cause)) track("error", { error: "need_login" });
-    }
-    return true;
+async function handleLoginFailure(err, { kind, silent, loaded, treatAsForce, label }) {
+  if (!isNeedLogin(err)) return false;
+  PIPELINES[kind].failure = "登录已失效，点击「刷新」重新登录。";
+  if ((silent && loaded && !treatAsForce) || !tabKinds(activeTab).includes(kind)) {
+    log("✗ 后台刷新" + label + "失败（未登录），保留现有数据:", err.message);
+  } else {
+    await showLoginCard(kind, err.message);
+    if (!diagnosedCxErrors.has(err.cause)) track("error", { error: "need_login" });
   }
-  return false;
+  return true;
 }
 
 // ============ 数据获取 ============
@@ -789,7 +809,7 @@ async function fetchStuWork() {
   const workUrl = "https://mooc1-api.chaoxing.com/work/stu-work";
   const load = () => fetchWithFallback(
     workUrl,
-    {}, t => !(/taskrefId|workRelationId|task-work|goTask/.test(t)), "作业聚合页 stu-work"
+    { retryRead: true }, t => !(/taskrefId|workRelationId|task-work|goTask/.test(t)), "作业聚合页 stu-work"
   );
   const { text, ok, status } = await fetchWithLoginRetry(load, workUrl);
   if (!ok) {
@@ -886,7 +906,7 @@ async function fetchExams() {
   const examUrl = "https://mooc1-api.chaoxing.com/exam-ans/exam/phone/examcode";
   const load = () => fetchWithFallback(
     examUrl,
-    {}, t => !(/task-exam|ks_list|goTask/.test(t)), "考试聚合页 examcode"
+    { retryRead: true }, t => !(/task-exam|ks_list|goTask/.test(t)), "考试聚合页 examcode"
   );
   const { text, ok, status } = await fetchWithLoginRetry(load, examUrl);
   if (!ok) {
@@ -1094,6 +1114,9 @@ async function fetchCourseCatalog({ tolerateErrors = true } = {}) {
     const load = () => fetchWithFallback(
       "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata",
       {
+        retryRead: true,
+        // 作业页只用目录补充课程名，不能让它拖住整页 30 秒。
+        signal: tolerateErrors ? AbortSignal.timeout(5000) : undefined,
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -1104,13 +1127,14 @@ async function fetchCourseCatalog({ tolerateErrors = true } = {}) {
       t => !(/course-list|courseName|课程/.test(t)),
       "课程列表 courselistdata"
     );
-    const { text: html, ok, status } = await fetchWithLoginRetry(load);
+    // 作业页由作业请求负责认证。避免作业已返回后，较慢的目录请求又发起登录。
+    const { text: html, ok, status } = await (tolerateErrors ? load() : fetchWithLoginRetry(load));
     if (!ok) {
       if (!tolerateErrors) {
         if (isAuthFailure(html, status)) throw new NeedLoginError("登录后仍无法读取课程列表。");
         throw new Error("课程列表请求失败或页面结构异常 status=" + status);
       }
-      return { names: {}, courses: [] };
+      return { names: {}, courses: [], authRequired: isAuthFailure(html, status) };
     }
     const doc = new DOMParser().parseFromString(html, "text/html");
     const map = {};
@@ -1135,10 +1159,17 @@ async function fetchCourseCatalog({ tolerateErrors = true } = {}) {
   }
 }
 
-// 课程名映射（作业/考试展示用）。失败或未登录时为空对象，不抛错。
-async function fetchCourseNames() {
-  const { names } = await fetchCourseCatalog();
-  return names;
+// 目录缺失时，优先采用作业中随附的课程名，再尝试上一次的名称。
+function workCourseNames(items, names, previous) {
+  // 只复用本次列表中课程和班级都相同的名称，不带入旧账号的整份目录。
+  const result = { ...names };
+  for (const item of items) {
+    if (!item.courseId || !item.clazzId) continue;
+    const key = itemCourseKey(item);
+    if (!names[key] && item.course) result[key] = item.course;
+    else if (!result[key] && previous[key]) result[key] = previous[key];
+  }
+  return result;
 }
 
 // ============ 章节作业（学习记录 → 章节测验） ============
@@ -1222,7 +1253,8 @@ async function buildAllChapterWorks(courses) {
       if (!failure || isNeedLogin(e)) failure = e;
     }
   });
-  if (failure) throw isNeedLogin(failure) ? failure : new Error("章节作业读取不完整，已保留原有数据，请稍后刷新。");
+  if (isNeedLogin(failure) || isFetchNetworkError(failure)) throw failure;
+  if (failure) throw new Error("章节作业读取不完整，请稍后刷新。");
   return lists.flat();
 }
 
@@ -1546,20 +1578,19 @@ async function enrichTaskCompletions(items) {
 async function buildAllTasks(courses) {
   const items = [];
   let failed = 0;
-  let loginErr = null;
   for (const c of courses) {
     try {
       const list = await fetchTasksForCourse(c.courseId, c.clazzId);
       items.push(...list);
       log("课程", c.courseId, "任务", list.length, "个（有效", list.filter(t => !t.expired).length, "）");
     } catch (e) {
-      failed++;
-      if (isNeedLogin(e)) loginErr = e;
       log("课程", c.courseId, "任务获取失败:", e.message);
+      if (isNeedLogin(e) || isFetchNetworkError(e)) throw e;
+      failed++;
     }
   }
   if (failed) {
-    throw loginErr || new Error(failed + " 门课程的任务列表获取失败，已保留原有数据");
+    throw new Error(failed + " 门课程的任务列表获取失败，请稍后刷新。");
   }
   await enrichTaskCompletions(items);
   return items;
@@ -2822,7 +2853,8 @@ function setupAdvancedUnlock() {
 //   loaded       「已加载」标记：不能用数组长度判断（空列表同样是加载成功），
 //                否则空数据会反复触发同一请求，等于把高频调用又请回来。
 //   inflight     各链路的在途 Promise：连点刷新 / 反复切页签时复用同一请求（并发去重）
-//   flags        在途请求的语义：silent 失败默认只写日志；若期间点了「刷新」则记 force，失败时仍弹错误
+//   flags        在途请求的语义：后台刷新不弹登录框，期间点了「刷新」则按手动请求处理
+//   failure      最近一次加载失败提示，按页签展示
 //   ts / source  数据获取时间戳与来源（"cache"=读缓存 / "net"=本次请求所得），
 //                用于工具栏右侧「数据/缓存 · Ns 前」提示
 //   cacheField   缓存条目中链路专属附加数据的字段名（作业=courseNameMap / 考试=desktopMaps）
@@ -3154,7 +3186,7 @@ document.addEventListener("visibilitychange", () => {
 //   缓存过期 → 先渲染旧数据（页面秒开）再后台静默刷新；无缓存 → 弹遮罩加载。
 // 缓存装载已由 PIPELINES[kind].cacheField/setExtra 配置化（applyCache 两链路共用）；
 // hooks 仅剩 fetchAndApply：发请求 + 落态 + writeCache + 成功日志，返回 same（去重比较键与成对
-// apply 逻辑各自不同）。work 侧含电脑版链接缓存清理与 autoLoginTried 补拉，
+// apply 逻辑各自不同）。work 侧含电脑版链接缓存清理与课程名回退，
 // exam 侧含 buildAllExamDesktopMaps，差异都收在各自闭包内。
 function createEnsure(kind, { fetchAndApply }) {
   const P = PIPELINES[kind];
@@ -3191,14 +3223,10 @@ function createEnsure(kind, { fetchAndApply }) {
     P.inflight = (async () => {
       if (silent) setRefreshPill(true);
       else setLoadingFor(kind, true);
-      if (!silent) hideError();
+      P.failure = "";
       try {
         const same = await fetchAndApply({ silent });
-        // 本次网络加载成功（重新登录也已生效）：重新武装静默失效提醒。
-        // 缓存命中路径在上方已提前 return，不会经过这里，故缓存数据不会误重置。
-        silentLoginReminded = false;
-        hideError();
-        hideLoginCard();
+        if (tabKinds(activeTab).includes(kind)) hideLoginCard();
         if (P.trackFeature) track("feature_used", { feature: P.trackFeature });
         if (same) {
           log(P.label + "数据无变化，跳过重绘（保留滚动位置）");
@@ -3207,22 +3235,19 @@ function createEnsure(kind, { fetchAndApply }) {
           render({ preserveScroll: silent });
         }
       } catch (err) {
-        // 失败不覆盖已有数据与缓存：静默刷新失败只在日志里提示
-        // 期间若点了「刷新」，按手动刷新把错误展示出来
+        // 失败不覆盖已有数据与缓存，按页签提示，避免另一条链路成功后清掉错误。
         const treatAsForce = force || P.flags.force;
-        if (await handleLoginFailure(err, { silent, loaded: P.loaded, treatAsForce, label: P.label })) return;
-        if (silent && P.loaded && !treatAsForce) {
-          log("✗ 后台刷新" + P.label + "失败，保留现有数据:", err.message);
-        } else {
-          showError(err.message || String(err));
-          setStatus("加载失败");
-        }
+        if (await handleLoginFailure(err, { kind, silent, loaded: P.loaded, treatAsForce, label: P.label })) return;
+        log("✗ " + P.label + "加载失败:", err.message);
+        P.failure = requestErrorMessage(err);
+        if (checkingWebLogin && tabKinds(activeTab).includes(kind)) setLoginError(P.failure);
         if (!diagnosedCxErrors.has(err)) track("error", { error: "request_failed" });
       } finally {
         P.inflight = null;
         P.flags = { silent: false, force: false };
         if (silent) setRefreshPill(false);
         else setLoadingFor(kind, false);
+        syncLoadErrors();
       }
     })();
     return P.inflight;
@@ -3237,10 +3262,11 @@ const ensureWorks = createEnsure("work", {
     for (const k of Object.keys(desktopEncCache)) delete desktopEncCache[k];
 
     // 课程名与作业聚合页并行（原实现是课程名先串行等待完，白多一个往返）
-    let [names, workHtml] = await Promise.all([fetchCourseNames(), fetchStuWork()]);
-    // 并行时课程名可能打在登录前；自动登录成功后再补一次
-    if (autoLoginTried && !Object.keys(names).length) names = await fetchCourseNames();
+    const [catalog, workHtml] = await Promise.all([fetchCourseCatalog(), fetchStuWork()]);
+    // 目录可能先于作业自动登录返回。仅在明确收到登录页后补查，网络故障不再触发第二轮重试。
+    const current = catalog.authRequired && autoLoginOk ? await fetchCourseCatalog() : catalog;
     const items = parseWorks(workHtml);
+    const names = workCourseNames(items, current.names, courseNameMap);
     hiddenStore.migrateBareIds("work", items);
 
     const P = PIPELINES.work;
@@ -3342,6 +3368,7 @@ async function ensureForTab(tab, { force = false } = {}) {
   const loaders = { work: ensureWorks, chapter: ensureChapters, exam: ensureExams, task: ensureTasks };
   for (const kind of tabKinds(tab)) {
     if (force || !PIPELINES[kind].loaded) await loaders[kind]({ force });
+    if (tab !== activeTab || $("#loginCard").style.display === "flex") break;
   }
 }
 
@@ -3376,6 +3403,7 @@ function render(opts = {}) {
   const listView = $("#listView");
   const advancedView = $("#advancedView");
   if (activeTab === "advanced") {
+    syncLoadErrors();
     listView.style.display = "none";
     advancedView.style.display = "block";
     setStatus("高级 · 调试日志");
@@ -3478,12 +3506,14 @@ function render(opts = {}) {
   }
 
   updateDataHint();
+  syncLoadErrors();
   startHintTimer();
   if (keepTop != null && scroller) scroller.scrollTop = keepTop;
 }
 
 // 切换 tab：只加载该页签需要的数据（作业与考试各自独立链路）
 function setTab(type) {
+  if (type !== activeTab) hideLoginCard();
   activeTab = type;
   closeContextMenu();
   $$(".tab").forEach(b => {
@@ -3499,12 +3529,22 @@ function setTab(type) {
 }
 
 function setStatus(text) { $("#status").textContent = text; }
-function showError(msg) {
+function syncLoadErrors() {
+  const failed = tabKinds(activeTab).map(k => PIPELINES[k]).filter(p => p.failure);
   const box = $("#error");
-  box.style.display = "block";
-  box.textContent = msg;
+  if ($("#loginCard").style.display === "flex") {
+    box.hidden = true;
+    return;
+  }
+  const missing = failed.some(p => !p.loaded);
+  // 首次加载失败时不显示「没有找到作业」等会让人误以为没有待办的空态。
+  $("#content").hidden = missing && activeTab !== "hidden";
+  box.hidden = !failed.length;
+  box.textContent = failed.map(p =>
+    p.label + (p.loaded ? "刷新失败，仍显示上次的数据。" : "加载失败。") + p.failure
+  ).join("\n");
+  if (failed.length) setStatus(missing ? "加载失败" : "刷新失败 · 数据可能已过期");
 }
-function hideError() { $("#error").style.display = "none"; }
 
 function restoreAllHidden() {
   let changed = hiddenStore.restoreAllCourses();
@@ -3570,9 +3610,29 @@ $$(".tab").forEach(btn => btn.addEventListener("click", () => setTab(btn.dataset
 $("#clearLog").addEventListener("click", () => { logBuffer.length = 0; $("#logBody").innerHTML = ""; });
 
 const loginForm = $("#loginForm");
+const loginRefresh = $("#loginRefresh");
+if (loginRefresh) {
+  loginRefresh.addEventListener("click", async () => {
+    if (checkingWebLogin) return;
+    checkingWebLogin = true;
+    setLoginError("");
+    loginRefresh.textContent = "正在检查…";
+    const controls = [loginRefresh, $("#loginSubmit"), $("#loginClear")];
+    for (const button of controls) button.disabled = true;
+    try {
+      await refreshCurrentTab();
+    } finally {
+      checkingWebLogin = false;
+      loginRefresh.textContent = "我已登录，刷新";
+      for (const button of controls) button.disabled = false;
+      if ($("#loginCard").style.display === "flex") loginRefresh.focus();
+    }
+  });
+}
 if (loginForm) {
   loginForm.addEventListener("submit", async e => {
     e.preventDefault();
+    if (checkingWebLogin) return;
     const phone = ($("#loginPhone") && $("#loginPhone").value.trim()) || "";
     const password = ($("#loginPassword") && $("#loginPassword").value) || "";
     if (!phone || !password) {
@@ -3583,6 +3643,7 @@ if (loginForm) {
     const clearBtn = $("#loginClear");
     if (btn) btn.disabled = true;
     if (clearBtn) clearBtn.disabled = true;
+    if (loginRefresh) loginRefresh.disabled = true;
     setLoginError("");
     try {
       await cxLogin({ phone, password });
@@ -3602,11 +3663,12 @@ if (loginForm) {
       track("feature_used", { feature: "login" });
       await refreshCurrentTab();
     } catch (err) {
-      setLoginError(err.message || String(err));
+      setLoginError(requestErrorMessage(err));
       if (!diagnosedCxErrors.has(err)) track("error", { error: "login_failed" });
     } finally {
       if (btn) btn.disabled = false;
       if (clearBtn) clearBtn.disabled = false;
+      if (loginRefresh) loginRefresh.disabled = false;
     }
   });
 }
