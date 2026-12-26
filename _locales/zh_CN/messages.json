@@ -4,7 +4,7 @@
     "description": "Extension display name"
   },
   "extDescription": {
-    "message": "汇总学习通各科作业与考试，点击打开电脑版页面。可选在扩展内登录；匿名使用统计可关闭。非官方。",
+    "message": "汇总学习通各科作业、章节测验、考试和课堂任务，点击打开对应页面。可选在扩展内登录，匿名使用统计可关闭。非官方。",
     "description": "Extension description"
   }
 }

@@ -18,6 +18,7 @@
       <nav>
         <ul>
           <li><button id="tabWork" class="tab nav-link active" data-type="work"><span class="tab-label">作业</span><span class="nav-badge" id="badgeWork" hidden></span></button></li>
+          <li><button id="tabChapter" class="tab nav-link" data-type="chapter" title="章节作业"><span class="tab-label">章节</span><span class="nav-badge" id="badgeChapter" hidden></span></button></li>
           <li><button id="tabExam" class="tab nav-link" data-type="exam"><span class="tab-label">考试</span><span class="nav-badge" id="badgeExam" hidden></span></button></li>
           <li><button id="tabTask" class="tab nav-link" data-type="task"><span class="tab-label">任务</span><span class="nav-badge" id="badgeTask" hidden></span></button></li>
           <li><button id="tabHidden" class="tab nav-link" data-type="hidden"><span class="tab-label">已隐藏</span><span class="nav-badge" id="badgeHidden" hidden></span></button></li>
@@ -53,7 +54,8 @@
               </select>
             </label>
             <label class="filter"><input type="checkbox" id="onlyPending" />仅看未完成</label>
-            <label class="filter"><input type="checkbox" id="onlySubmittable" />仅看可提交</label>
+            <label class="filter"><input type="checkbox" id="onlySubmittable" /><span id="submittableLabel">仅看可提交</span></label>
+            <label class="filter" id="chapterJobFilter" style="display:none"><input type="checkbox" id="onlyChapterJobs" />仅看任务点</label>
             <label class="sort-label">排序
               <select id="sortSelect" class="sort-select">
                 <option value="deadline-asc">截止最早优先</option>
@@ -126,7 +128,7 @@
       <img class="agreement-logo" src="icon128.png" alt="" />
       <div class="agreement-hello">欢迎使用</div>
       <h2 id="agreementTitle" class="agreement-title">学习通作业聚合</h2>
-      <p class="agreement-desc">汇总本学期作业、考试和课堂任务，在电脑上打开对应页面。</p>
+      <p class="agreement-desc">汇总作业、章节测验、考试和课堂任务，在电脑上打开对应页面。</p>
       <p class="agreement-linkline">详情请查看<a id="agreementLink" href="https://refree.rth1.xyz/agreement.html" target="_blank" rel="noopener noreferrer">《用户协议》</a></p>
       <div class="agreement-actions">
         <button type="button" id="agreementConfirm" class="control-button primary-btn">同意并继续</button>

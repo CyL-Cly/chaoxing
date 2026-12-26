@@ -790,6 +790,13 @@ aside nav ul li button.tab .tab-label {
     border-color: var(--accent);
 }
 
+.work-item .chapter-name {
+    display: block;
+    font-size: 12px;
+    margin-top: 3px;
+    color: var(--text-secondary);
+}
+
 .work-item .work-title {
     flex: 1;
     font-size: 14px;

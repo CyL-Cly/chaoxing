@@ -1123,7 +1123,8 @@ async function fetchCourseCatalog({ tolerateErrors = true } = {}) {
       const clazzId = clazzEl && clazzEl.value;
       const name = nameEl && nameEl.textContent.trim();
       if (!courseId || !clazzId) continue;
-      courses.push({ courseId, clazzId });
+      const cpi = $(".curPersonId", card)?.value || "";
+      courses.push({ courseId, clazzId, cpi });
       if (name) map[`${courseId}_${clazzId}`] = name;
     }
     return { names: map, courses };
@@ -1138,6 +1139,119 @@ async function fetchCourseCatalog({ tolerateErrors = true } = {}) {
 async function fetchCourseNames() {
   const { names } = await fetchCourseCatalog();
   return names;
+}
+
+// ============ 章节作业（学习记录 → 章节测验） ============
+
+const CHAPTER_BASE = "https://stat2-ans.chaoxing.com/stat2/chapter-exam/s/";
+
+function chapterIndexUrl({ courseId, clazzId, cpi }) {
+  return cxUrl(CHAPTER_BASE + "index", { courseid: courseId, cpi, clazzid: clazzId, ut: "s" });
+}
+
+function parseChapterWork(row, course) {
+  // identif=1 是章节分组标题。一个章节内可以有多份测验，同一测验也可能被复用。
+  if (row.identif === 1) return null;
+  if (row.identif !== 0 || !row.chapterId || row.workId == null) throw new Error("章节测验条目格式异常");
+  // 部分真实测验的 workId 为 0，补上标题以区分同节内的多份测验。
+  const workKey = Number(row.workId) === 0 ? "0_" + row.title : row.workId;
+  const redo = row.status === 1 && row.redoUnSubmit;
+  const status = redo ? "重做未提交" : row.statusStr || (row.status === 4 ? "已完成" : "状态未知");
+  const done = !redo && (row.status === 4 || /^(已完成|已提交|待批阅|已批阅)$/.test(status));
+  const closed = row.chapterStatus === "close" || /已截止|已过期|已结束/.test(status);
+  return {
+    ...course, chapterId: String(row.chapterId), chapterWorkId: row.chapterId + "_" + workKey,
+    title: row.title || "章节测验", chapterName: row.chapterName || "",
+    typeLabel: row.isNonJob ? "非任务点" : "任务点",
+    status: closed ? status + " · 已关闭" : status,
+    completion: done ? "done" : "pending", expired: closed
+  };
+}
+
+async function fetchChapterWorksForCourse(course) {
+  const { courseId, clazzId, cpi } = course;
+  if (!cpi) throw new Error("课程缺少学生标识，无法读取章节作业");
+  const items = new Map();
+  const pageSize = 16;
+  let total;
+  // 与网页保持一致，status=0 查询全部，pEnc 为空。空课的 currentPageNo 与 totalPage 均为 0。
+  const url = new URL(CHAPTER_BASE + "tests/data");
+  url.search = new URLSearchParams({ clazzid: clazzId, courseid: courseId, cpi, ut: "s", pEnc: "", pageSize, status: 0 });
+  for (let page = 1; ; page++) {
+    url.searchParams.set("page", page);
+    let data;
+    const load = () => fetchWithFallback(url.href, {
+      headers: { accept: "application/json, text/plain, */*", "x-requested-with": "XMLHttpRequest" },
+      referrer: chapterIndexUrl(course)
+    }, text => {
+      try {
+        const result = JSON.parse(text);
+        data = result.status === true && result.data;
+        return !data;
+      } catch { return true; }
+    }, "章节测验列表");
+    const { text, ok, status } = await fetchWithLoginRetry(load);
+    if (!ok && isAuthFailure(text, status)) throw new NeedLoginError("请登录学习通后刷新章节作业。");
+    const { pageInfo, results } = data || {};
+    total ??= pageInfo?.totalResult;
+    if (!ok || !Array.isArray(results) || !Number.isInteger(total) || total < 0 ||
+        pageInfo?.totalResult !== total || pageInfo.totalPage !== Math.ceil(total / pageSize) ||
+        pageInfo.currentPageNo !== (total === 0 ? 0 : page)) {
+      throw new Error("章节测验分页异常");
+    }
+    for (const row of results) {
+      const item = parseChapterWork(row, course);
+      if (item) items.set(item.chapterWorkId, item);
+    }
+    if (page >= pageInfo.totalPage) {
+      if (items.size !== total) throw new Error("章节测验数量与列表不符");
+      return [...items.values()];
+    }
+  }
+}
+
+async function buildAllChapterWorks(courses) {
+  const lists = [];
+  let failure;
+  await mapTaskStatuses(courses, 3, async (course, i) => {
+    if (failure) return;
+    try {
+      lists[i] = await fetchChapterWorksForCourse(course);
+    } catch (e) {
+      log("章节作业获取失败", course.courseId, e.message);
+      if (!failure || isNeedLogin(e)) failure = e;
+    }
+  });
+  if (failure) throw isNeedLogin(failure) ? failure : new Error("章节作业读取不完整，已保留原有数据，请稍后刷新。");
+  return lists.flat();
+}
+
+function chapterTransferUrl(item, enc, openc) {
+  const { courseId, clazzId, cpi, chapterId } = item;
+  const refer = cxUrl("https://mooc1.chaoxing.com/mycourse/studentstudy", {
+    chapterId, courseId, clazzid: clazzId, enc, mooc2: 1, cpi, openc
+  });
+  return cxUrl("https://mooc1.chaoxing.com/mycourse/transfer", {
+    moocId: courseId, clazzid: clazzId, ut: "s", refer
+  });
+}
+
+async function openChapterWork(item) {
+  const index = chapterIndexUrl(item);
+  if (item.expired) return openTab(index);
+  // 仅在点击时读网页的跳转参数，刷新列表不会打开学习页或缓存临时链接。
+  try {
+    const response = await cxFetch(index);
+    if (response.ok) {
+      const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+      const enc = $("#enc", doc)?.value;
+      const openc = $("#openc", doc)?.value;
+      if (enc && openc) return openTab(chapterTransferUrl(item, enc, openc));
+    }
+  } catch (e) {
+    log("章节链接读取失败，改为打开本课章节测验列表", e.message);
+  }
+  openTab(index);
 }
 
 // ============ 任务（课堂活动，逐科目） ============
@@ -1501,9 +1615,10 @@ const HIDDEN_KEY = "chaoxing.hiddenItems.v2";
 const HIDDEN_LEGACY_V1_KEY = "chaoxing.hiddenItems.v1";
 const HIDDEN_LEGACY_WORK_KEY = "chaoxing.hiddenWorks.v1";
 
-const KINDS = ["work", "exam", "task"];
+const KINDS = ["work", "chapter", "exam", "task"];
 
 function itemKindId(item, kind) {
+  if (kind === "chapter") return item.chapterWorkId;
   if (kind === "exam") return item.examId;
   if (kind === "task") return item.taskId;
   return item.workId;
@@ -1526,7 +1641,7 @@ function toIdSet(arr) {
 // 隐藏集合：唯一状态真源，内部用 Set 维护被隐藏的 id（判存 O(1)），变更即落盘。
 // 读写均包 try/catch：解析失败或存储不可用时降级为内存态，不阻塞列表渲染。
 const hiddenStore = (() => {
-  const state = { work: new Set(), exam: new Set(), task: new Set() };
+  const state = Object.fromEntries(KINDS.map(kind => [kind, new Set()]));
 
   try {
     const raw = localStorage.getItem(HIDDEN_KEY);
@@ -1578,7 +1693,7 @@ const hiddenStore = (() => {
   }
 
   function summary() {
-    return "当前已隐藏 作业" + state.work.size + "个 / 考试" + state.exam.size + "个 / 任务" + state.task.size + "个";
+    return "当前已隐藏 " + KINDS.map(k => PIPELINES[k].label + state[k].size + "个").join(" / ");
   }
 
   function match(kind, item) {
@@ -1671,7 +1786,9 @@ const hiddenStore = (() => {
 })();
 
 window.addEventListener("storage", e => {
-  if (e.key === HIDDEN_KEY && hiddenStore.reload()) render();
+  if (e.key !== HIDDEN_KEY || !hiddenStore.reload()) return;
+  render();
+  if (activeTab === "hidden") ensureForTab(activeTab);
 });
 
 // ============ 右键菜单（单例复用） ============
@@ -1798,6 +1915,7 @@ function matchesQuery(it, q, courseNameMap) {
   if (!q) return true;
   const needle = q.toLowerCase();
   if ((it.title || "").toLowerCase().includes(needle)) return true;
+  if ((it.chapterName || "").toLowerCase().includes(needle)) return true;
   return courseLabel(it.courseId, it.clazzId, it.course, courseNameMap).toLowerCase().includes(needle);
 }
 
@@ -1903,18 +2021,15 @@ function setNavBadge(id, count, muted, title) {
 }
 
 function updateNavBadges() {
-  const workCount = PIPELINES.work.loaded
-    ? PIPELINES.work.items.filter(w => !hiddenStore.has("work", w) && isActionableItem(w)).length
-    : 0;
-  const examCount = PIPELINES.exam.loaded
-    ? PIPELINES.exam.items.filter(e => !hiddenStore.has("exam", e) && isActionableItem(e)).length
-    : 0;
-  setNavBadge("badgeWork", workCount, false, "可提交未完成作业 " + workCount);
-  setNavBadge("badgeExam", examCount, false, "可提交未完成考试 " + examCount);
-  const taskCount = PIPELINES.task.loaded
-    ? PIPELINES.task.items.filter(t => !hiddenStore.has("task", t) && isActionableItem(t)).length
-    : 0;
-  setNavBadge("badgeTask", taskCount, false, "进行中任务 " + taskCount);
+  for (const [kind, id, title] of [
+    ["work", "badgeWork", "可提交未完成作业"],
+    ["chapter", "badgeChapter", "开放且未完成的章节测验（含非任务点）"],
+    ["exam", "badgeExam", "可提交未完成考试"],
+    ["task", "badgeTask", "进行中任务"]
+  ]) {
+    const count = PIPELINES[kind].items.filter(it => !hiddenStore.has(kind, it) && isActionableItem(it)).length;
+    setNavBadge(id, count, false, title + " " + count);
+  }
   const hiddenTotal = hiddenStore.size();
   setNavBadge("badgeHidden", hiddenTotal, true, "已隐藏 " + hiddenTotal);
 }
@@ -1938,7 +2053,7 @@ function addHiddenControls(item, kind, { children, isHiddenView, idKey }) {
   const menuItems = () => [
     isHiddenView
       ? { text: "取消隐藏", onClick: () => { if (hiddenStore.restore(kind, item)) render(); } }
-      : { text: kind === "work" ? "隐藏作业" : kind === "task" ? "隐藏任务" : "隐藏考试", onClick: () => { if (hiddenStore.hide(kind, item)) render(); } }
+      : { text: "隐藏" + PIPELINES[kind].label, onClick: () => { if (hiddenStore.hide(kind, item)) render(); } }
   ];
   li.addEventListener("contextmenu", ev => {
     ev.preventDefault();
@@ -1975,7 +2090,9 @@ function buildItemChildren(item, courseNameMap, showCourse, linkMeta) {
       text: courseLabel(item.courseId, item.clazzId, item.course, courseNameMap)
     }));
   }
-  children.push(el("span", { class: "work-title", text: item.title }));
+  const title = el("span", { class: "work-title", text: item.title });
+  if (item.chapterName) title.appendChild(el("span", { class: "chapter-name", text: item.chapterName }));
+  children.push(title);
   const dl = deadlineEl(item.remainMs, !isPendingItem(item));
   if (dl) children.push(dl);
   children.push(el("span", {
@@ -1984,7 +2101,8 @@ function buildItemChildren(item, courseNameMap, showCourse, linkMeta) {
     style: linkMeta.style || "",
     title: linkMeta.title || ""
   }));
-  children.push(el("span", { class: `badge ${statusClass(item.status)}`, text: statusText(item.status) }));
+  const badge = item.chapterWorkId ? item.completion : statusClass(item.status);
+  children.push(el("span", { class: `badge ${badge}`, text: statusText(item.status) }));
   return children;
 }
 
@@ -2004,6 +2122,29 @@ function buildWorkList(items, courseNameMap, showCourse, opts = {}) {
     ul.appendChild(li);
   }
   return ul;
+}
+
+function appendChapterBody(container, list, names, opts = {}) {
+  // 统计页没有截止时间，始终按课程及原章节顺序展示。
+  appendGroupedList(container, list, names, SORT_DEFAULT, opts, {
+    countText: g => `${g.list.length} 项`,
+    openLinkText: "本课章节测验",
+    onOpenCourse: (_, __, first) => openTab(chapterIndexUrl(first)),
+    buildList(items) {
+      const ul = el("ul", { class: "work-list" });
+      for (const item of items) {
+        const children = buildItemChildren(item, names, false, {
+          text: item.typeLabel, title: item.expired ? "查看本课测验列表" : "打开所在章节"
+        });
+        const li = addHiddenControls(item, "chapter", {
+          children, isHiddenView: opts.context === "hidden", idKey: "chapterWorkId"
+        });
+        li.addEventListener("click", () => openChapterWork(item));
+        ul.appendChild(li);
+      }
+      return ul;
+    }
+  });
 }
 
 // 课堂任务列表（签到/随堂练习/主题讨论等）。点击打开对应详情页；过期项仍可打开查看。
@@ -2148,7 +2289,7 @@ function appendGroupedList(container, list, courseNameMap, mode, opts, hooks) {
       header.querySelector(".course-open").addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        onOpenCourse(g.courseId, g.clazzId);
+        onOpenCourse(g.courseId, g.clazzId, g.list[0]);
       });
 
       container.appendChild(el("div", { class: "course-group" }, [header, buildList(g.list, false)]));
@@ -2250,22 +2391,24 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
   const content = $("#content");
   content.innerHTML = "";
 
+  const hiddenChapters = applyQueryAndCourse(PIPELINES.chapter.items.filter(it => hiddenStore.has("chapter", it)), chapterNameMap);
   const hiddenWorks = applyQueryAndCourse(PIPELINES.work.items.filter(w => hiddenStore.has("work", w)), courseNameMap);
   const hiddenExams = applyQueryAndCourse(PIPELINES.exam.items.filter(e => hiddenStore.has("exam", e)), courseNameMap);
   const hiddenTasks = applyQueryAndCourse(PIPELINES.task.items.filter(t => hiddenStore.has("task", t)), taskNameMap);
-  log("渲染已隐藏列表: 作业 " + hiddenWorks.length + " 个, 考试 " + hiddenExams.length + " 个, 任务 " + hiddenTasks.length + " 个, 排序 " + mode);
+  const total = hiddenWorks.length + hiddenChapters.length + hiddenExams.length + hiddenTasks.length;
+  log("渲染已隐藏列表:", total, "项, 排序", mode);
 
-  if (hiddenWorks.length + hiddenExams.length + hiddenTasks.length === 0) {
+  if (!total) {
     if (hasQueryOrCourse()) {
       content.appendChild(el("div", { class: "empty" }, emptyFilterNodes("已隐藏条目")));
     } else {
       // 空态引导：告知用户隐藏入口
       content.appendChild(el("div", { class: "empty" }, [
-        el("div", { class: "empty-title", text: "暂无已隐藏的作业、考试或任务" }),
+        el("div", { class: "empty-title", text: "暂无已隐藏的条目" }),
         el("div", { class: "empty-tip", text: "右键条目可以将其隐藏" })
       ]));
     }
-    return { workCount: 0, examCount: 0 };
+    return 0;
   }
 
   const sections = [
@@ -2274,6 +2417,12 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
       tip: "右键作业可以将其隐藏",
       count: hiddenWorks.length,
       build: c => appendWorkBody(c, hiddenWorks, courseNameMap, mode, { context: "hidden", flatHeader: false })
+    },
+    {
+      label: "已隐藏章节作业",
+      tip: "右键章节作业可以将其隐藏",
+      count: hiddenChapters.length,
+      build: c => appendChapterBody(c, hiddenChapters, chapterNameMap, { context: "hidden" })
     },
     {
       label: "已隐藏考试",
@@ -2300,7 +2449,7 @@ function renderHidden(courseNameMap, examDesktopMaps, mode) {
     }
     s.build(content);
   }
-  return { workCount: hiddenWorks.length, examCount: hiddenExams.length, taskCount: hiddenTasks.length };
+  return total;
 }
 
 // 打开单个考试：优先电脑版，回退手机版（过期条目在 buildExamList 的点击处已拦截）
@@ -2617,6 +2766,19 @@ const PIPELINES = {
     ts: 0,
     source: ""
   },
+  chapter: {
+    label: "章节作业",
+    cacheKey: "chaoxing.cache.chapters.v1",
+    loadingText: "正在逐科目检查章节作业…",
+    cacheField: "chapterNameMap",
+    setExtra: v => { chapterNameMap = v; },
+    items: [],
+    loaded: false,
+    inflight: null,
+    flags: { silent: false, force: false },
+    ts: 0,
+    source: ""
+  },
   exam: {
     label: "考试",
     cacheKey: "chaoxing.cache.exams.v1",
@@ -2648,6 +2810,7 @@ const PIPELINES = {
 };
 
 let courseNameMap = {};
+let chapterNameMap = {};
 let taskNameMap = {};
 let examDesktopMaps = {};
 
@@ -2689,7 +2852,7 @@ let preferredCourseKey = "";
 // 「高级」页签不持久化（默认隐藏，需连点版本号解锁）。
 const UI_PREFS_KEY = "chaoxing.uiPrefs.v1";
 const VALID_SORT = new Set(["deadline-asc", "deadline-desc", "default"]);
-const VALID_TAB = new Set(["work", "exam", "task", "hidden"]);
+const VALID_TAB = new Set([...KINDS, "hidden"]);
 
 function readUiPrefs() {
   return readJsonStorage(UI_PREFS_KEY, {
@@ -2710,6 +2873,7 @@ function writeUiPrefs() {
   const courseEl = $("#courseSelect");
   const searchEl = $("#searchInput");
   const payload = {
+    onlyChapterJobs: $("#onlyChapterJobs").checked,
     onlyPending: !!(pendingEl && pendingEl.checked),
     onlySubmittable: !!(subEl && subEl.checked),
     sortMode: (sortEl && VALID_SORT.has(sortEl.value)) ? sortEl.value : "deadline-asc",
@@ -2733,6 +2897,7 @@ function applyUiPrefs() {
   const pendingEl = $("#onlyPending");
   const subEl = $("#onlySubmittable");
   const sortEl = $("#sortSelect");
+  $("#onlyChapterJobs").checked = prefs.onlyChapterJobs === true;
   if (pendingEl && typeof prefs.onlyPending === "boolean") pendingEl.checked = prefs.onlyPending;
   if (subEl && typeof prefs.onlySubmittable === "boolean") subEl.checked = prefs.onlySubmittable;
   if (sortEl && VALID_SORT.has(prefs.sortMode)) {
@@ -2858,17 +3023,8 @@ let hintTimer = null;
 
 // 当前页签展示的数据来源：已隐藏页取作业、考试与任务里最旧的一份
 function hintInfo() {
-  if (activeTab === "exam") return PIPELINES.exam.loaded ? { ts: PIPELINES.exam.ts, src: PIPELINES.exam.source } : null;
-  if (activeTab === "task") return PIPELINES.task.loaded ? { ts: PIPELINES.task.ts, src: PIPELINES.task.source } : null;
-  if (activeTab === "hidden") {
-    const list = [];
-    if (PIPELINES.work.loaded) list.push({ ts: PIPELINES.work.ts, src: PIPELINES.work.source });
-    if (PIPELINES.exam.loaded) list.push({ ts: PIPELINES.exam.ts, src: PIPELINES.exam.source });
-    if (PIPELINES.task.loaded) list.push({ ts: PIPELINES.task.ts, src: PIPELINES.task.source });
-    if (!list.length) return null;
-    return list.reduce((a, b) => (b.ts < a.ts ? b : a));
-  }
-  return PIPELINES.work.loaded ? { ts: PIPELINES.work.ts, src: PIPELINES.work.source } : null;
+  const oldest = tabKinds(activeTab).map(k => PIPELINES[k]).filter(p => p.loaded).sort((a, b) => a.ts - b.ts)[0];
+  return oldest ? { ts: oldest.ts, src: oldest.source } : null;
 }
 
 function updateDataHint() {
@@ -2944,7 +3100,7 @@ function createEnsure(kind, { fetchAndApply }) {
         applyCache(kind, entry);
         log("✓ " + P.label + "命中新鲜缓存（" + formatAgo(cacheAgeMs(entry)) + "），本次不请求");
         render();
-        track("feature_used", { feature: P.trackFeature });
+        if (P.trackFeature) track("feature_used", { feature: P.trackFeature });
         return;
       }
       if (entry) {
@@ -2967,7 +3123,7 @@ function createEnsure(kind, { fetchAndApply }) {
         silentLoginReminded = false;
         hideError();
         hideLoginCard();
-        track("feature_used", { feature: P.trackFeature });
+        if (P.trackFeature) track("feature_used", { feature: P.trackFeature });
         if (same) {
           log(P.label + "数据无变化，跳过重绘（保留滚动位置）");
           updateDataHint();
@@ -3050,7 +3206,25 @@ const ensureExams = createEnsure("exam", {
   }
 });
 
-// 确保任务（课堂活动）数据就绪。只在点开「任务」页签或在该页签点刷新时调用。
+// 章节测验独立缓存，整批加载成功后再替换已有列表。
+const ensureChapters = createEnsure("chapter", {
+  async fetchAndApply({ silent }) {
+    const { names, courses } = await fetchCourseCatalog({ tolerateErrors: false });
+    if (!courses.length) throw new Error("当前账号未读取到课程，无法检查章节作业。");
+    const items = await buildAllChapterWorks(courses);
+    const P = PIPELINES.chapter;
+    const same = silent && P.loaded && JSON.stringify([P.items, chapterNameMap]) === JSON.stringify([items, names]);
+    chapterNameMap = names;
+    P.items = items;
+    P.loaded = true;
+    P.ts = Date.now();
+    P.source = "net";
+    writeCache("chapter", { items, chapterNameMap });
+    log("章节作业:", items.length, "个");
+    return same;
+  }
+});
+
 const ensureTasks = createEnsure("task", {
   async fetchAndApply({ silent }) {
     const { names, courses } = await fetchCourseCatalog({ tolerateErrors: false });
@@ -3081,23 +3255,17 @@ async function bootstrap() {
   continueBootstrap();
 }
 
-// 按页签补齐数据（bootstrap / 切页签 / 手动刷新三处共用，消除三份易漂移的重复分支）：
-// exam 只补考试；hidden 需要作业、考试与任务（顺序请求，避免并发打同一批接口）；
-// work（默认）只补作业；advanced 是纯日志页不拉数据。已加载的链路跳过（force 时强制）。
+// 已隐藏页只加载有隐藏记录的类型，避免每次打开都逐课扫描章节和课堂任务。
+function tabKinds(tab) {
+  if (tab === "hidden") return KINDS.filter(k => hiddenStore.size(k) > 0);
+  return KINDS.includes(tab) ? [tab] : [];
+}
+
 async function ensureForTab(tab, { force = false } = {}) {
-  // 用已启动标志而非再读 localStorage：存储写入失败时用户仍已明确点过「同意」
   if (!agreedStarted) return;
-  const opts = { force };
-  if (tab === "exam") {
-    if (force || !PIPELINES.exam.loaded) await ensureExams(opts);
-  } else if (tab === "task") {
-    if (force || !PIPELINES.task.loaded) await ensureTasks(opts);
-  } else if (tab === "hidden") {
-    if (force || !PIPELINES.work.loaded) await ensureWorks(opts);
-    if (force || !PIPELINES.exam.loaded) await ensureExams(opts);
-    if (force || !PIPELINES.task.loaded) await ensureTasks(opts);
-  } else if (tab !== "advanced") {
-    if (force || !PIPELINES.work.loaded) await ensureWorks(opts);
+  const loaders = { work: ensureWorks, chapter: ensureChapters, exam: ensureExams, task: ensureTasks };
+  for (const kind of tabKinds(tab)) {
+    if (force || !PIPELINES[kind].loaded) await loaders[kind]({ force });
   }
 }
 
@@ -3155,6 +3323,11 @@ function render(opts = {}) {
   const hideFilters = activeTab === "hidden";
   $$(".toolbar .filter").forEach(lbl => { lbl.style.display = hideFilters ? "none" : "flex"; });
 
+  const isChapter = activeTab === "chapter";
+  $("#chapterJobFilter").style.display = isChapter ? "flex" : "none";
+  $("#submittableLabel").textContent = isChapter ? "仅看开放待办" : "仅看可提交";
+  sortSel.closest("label").style.display = isChapter ? "none" : "";
+
   const restoreAllBtn = $("#restoreAllBtn");
   if (restoreAllBtn) {
     const hasHidden = hiddenStore.size() > 0;
@@ -3163,10 +3336,24 @@ function render(opts = {}) {
 
   const hiddenWorkCount = hiddenStore.size("work");
   const hiddenExamCount = hiddenStore.size("exam");
-  const courseItems = PIPELINES.work.items.concat(PIPELINES.exam.items, PIPELINES.task.items);
-  const courseNames = Object.assign({}, courseNameMap, taskNameMap);
+  const courseItems = KINDS.flatMap(k => PIPELINES[k].items);
+  const courseNames = Object.assign({}, courseNameMap, taskNameMap, chapterNameMap);
   syncCourseSelect(courseItems, courseNames);
-  if (activeTab === "exam") {
+  if (isChapter) {
+    const onlyJobs = $("#onlyChapterJobs").checked;
+    const items = PIPELINES.chapter.items.filter(it => !onlyJobs || it.typeLabel === "任务点");
+    const visible = items.filter(it => !hiddenStore.has("chapter", it));
+    const shown = renderList({
+      kind: "chapter", kindLabel: onlyJobs ? "任务点章节测验" : "章节作业", items,
+      onlyPending, onlySubmittable, courseNameMap: chapterNameMap,
+      mode: SORT_DEFAULT, appendBody: (content, list) => appendChapterBody(content, list, chapterNameMap)
+    });
+    const s = summarizeItems(visible);
+    const parts = [`章节测验 ${visible.length}`, `未完成 ${s.pending}`, `已关闭 ${s.expired}`];
+    if (hiddenStore.size("chapter")) parts.push(`已隐藏 ${hiddenStore.size("chapter")}`);
+    if (shown.length !== visible.length) parts.push(`显示 ${shown.length}`);
+    setStatus(parts.join(" · "));
+  } else if (activeTab === "exam") {
     if (PIPELINES.exam.loaded) rehydrateItems(PIPELINES.exam.items);
     const visible = PIPELINES.exam.items.filter(e => !hiddenStore.has("exam", e));
     const shown = renderExams(PIPELINES.exam.items, onlyPending, onlySubmittable, courseNameMap, examDesktopMaps, sortMode, { context: "exam" });
@@ -3188,12 +3375,10 @@ function render(opts = {}) {
     if (PIPELINES.work.loaded) rehydrateItems(PIPELINES.work.items);
     if (PIPELINES.exam.loaded) rehydrateItems(PIPELINES.exam.items);
     if (PIPELINES.task.loaded) rehydrateItems(PIPELINES.task.items);
-    const shown = renderHidden(courseNameMap, examDesktopMaps, sortMode) || { workCount: 0, examCount: 0, taskCount: 0 };
-    const hiddenTaskCount = hiddenStore.size("task");
-    const shownTotal = shown.workCount + shown.examCount + (shown.taskCount || 0);
-    const hiddenTotal = hiddenWorkCount + hiddenExamCount + hiddenTaskCount;
-    setStatus(`已隐藏：作业 ${hiddenWorkCount} 个 · 考试 ${hiddenExamCount} 个 · 任务 ${hiddenTaskCount} 个` +
-      (shownTotal !== hiddenTotal ? ` · 显示 ${shownTotal}` : ""));
+    const shown = renderHidden(courseNameMap, examDesktopMaps, sortMode);
+    const counts = KINDS.map(k => PIPELINES[k].label + " " + hiddenStore.size(k));
+    if (shown !== hiddenStore.size()) counts.push(`显示 ${shown}`);
+    setStatus("已隐藏 · " + counts.join(" · "));
   } else {
     if (PIPELINES.work.loaded) rehydrateItems(PIPELINES.work.items);
     const visible = PIPELINES.work.items.filter(w => !hiddenStore.has("work", w));
@@ -3208,15 +3393,9 @@ function render(opts = {}) {
   updateNavBadges();
 
   // 数据尚未就绪时，状态栏给出与遮罩一致的进度文案
-  if (activeTab === "work" && !PIPELINES.work.loaded) {
-    setStatus(PIPELINES.work.loadingText);
-  } else if (activeTab === "exam" && !PIPELINES.exam.loaded) {
-    setStatus(PIPELINES.exam.loadingText);
-  } else if (activeTab === "task" && !PIPELINES.task.loaded) {
-    setStatus(PIPELINES.task.loadingText);
-  } else if (activeTab === "hidden" && (!PIPELINES.work.loaded || !PIPELINES.exam.loaded || !PIPELINES.task.loaded)) {
-    const loading = [PIPELINES.work, PIPELINES.exam, PIPELINES.task].filter(p => !p.loaded).map(p => p.label);
-    setStatus("正在检查" + loading.join("、") + "…");
+  const loading = tabKinds(activeTab).map(k => PIPELINES[k]).filter(p => !p.loaded);
+  if (loading.length) {
+    setStatus(activeTab === "hidden" ? "正在检查" + loading.map(p => p.label).join("、") + "…" : loading[0].loadingText);
   }
 
   updateDataHint();
@@ -3250,17 +3429,10 @@ function hideError() { $("#error").style.display = "none"; }
 
 function restoreAllHidden() {
   let changed = false;
-  for (const w of PIPELINES.work.items) {
-    if (hiddenStore.has("work", w) && hiddenStore.restore("work", w)) changed = true;
-  }
-  for (const e of PIPELINES.exam.items) {
-    if (hiddenStore.has("exam", e) && hiddenStore.restore("exam", e)) changed = true;
-  }
-  for (const t of PIPELINES.task.items) {
-    if (hiddenStore.has("task", t) && hiddenStore.restore("task", t)) changed = true;
-  }
   for (const kind of KINDS) {
-    // 链路未加载完成时 items 为空，此时清理会误删有效的隐藏记录
+    for (const item of PIPELINES[kind].items) {
+      if (hiddenStore.restore(kind, item)) changed = true;
+    }
     if (PIPELINES[kind].loaded && hiddenStore.prune(kind, PIPELINES[kind].items)) changed = true;
   }
   if (changed) {
@@ -3280,6 +3452,7 @@ function persistAndRender() {
 $("#refreshBtn").addEventListener("click", refreshCurrentTab);
 const restoreAllBtnEl = $("#restoreAllBtn");
 if (restoreAllBtnEl) restoreAllBtnEl.addEventListener("click", restoreAllHidden);
+$("#onlyChapterJobs").addEventListener("change", persistAndRender);
 $("#onlyPending").addEventListener("change", persistAndRender);
 $("#onlySubmittable").addEventListener("change", persistAndRender);
 $("#sortSelect").addEventListener("change", persistAndRender);

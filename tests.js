@@ -53,6 +53,7 @@ function courseCatalogGlobals() {
   const fields = {
     ".courseId": { value: "course-1" },
     ".clazzId": { value: "class-1" },
+    ".curPersonId": { value: "student-1" },
     ".course-name": { textContent: "  模拟课程  " }
   };
   const card = { querySelector: selector => fields[selector] || null };
@@ -271,7 +272,120 @@ test("任务课程目录认证失败后自动登录并重试原请求", async ()
   assert.equal(warms, 0);
   assert.equal(catalog.courses.length, 1);
   assert.equal(catalog.courses[0].courseId, "course-1");
+  assert.equal(catalog.courses[0].cpi, "student-1");
   assert.equal(catalog.names["course-1_class-1"], "模拟课程");
+});
+
+const chapterCourse = { courseId: "10", clazzId: "20", cpi: "30" };
+const chapterRow = {
+  identif: 0, chapterId: 11, workId: 0, title: "第一讲测验", chapterName: "1.1、政策",
+  statusStr: "已查看", status: 0, chapterStatus: "open", isNonJob: false
+};
+
+test("章节作业区分分组、零 ID 测验、非任务点及学生完成状态", () => {
+  const { parseChapterWork: parse, isActionableItem, isPendingItem, itemHideKey, matchesQuery } = loadAppFunctions([
+    "parseChapterWork", "isPendingItem", "isSubmittableItem", "isActionableItem", "itemHideKey", "itemKindId", "matchesQuery"
+  ]);
+  const item = patch => parse({ ...chapterRow, ...patch }, chapterCourse);
+  assert.equal(parse({ identif: 1 }, chapterCourse), null);
+  assert.equal(item().typeLabel, "任务点");
+  assert.equal(item({ isNonJob: true }).typeLabel, "非任务点");
+  assert.equal(matchesQuery(item(), "政策", {}), true);
+  const key = row => itemHideKey(row, "chapter");
+  for (const other of [{ workId: 2 }, { chapterId: 12 }, { title: "第二份" }]) {
+    assert.notEqual(key(item()), key(item(other)));
+  }
+  assert.notEqual(key(item()), key({ ...item(), clazzId: "21" }));
+  assert.equal(isActionableItem(item()), true);
+  assert.equal(isActionableItem(item({ chapterStatus: "close" })), false);
+  assert.equal(isPendingItem(item({ chapterStatus: "close" })), true);
+  assert.equal(isPendingItem(item({ status: 4, statusStr: "已完成" })), false);
+  assert.equal(isPendingItem(item({ status: 1, statusStr: "已提交", redoUnSubmit: true })), true);
+});
+
+test("章节分页按课程学生标识读取全部测验，支持登录重试、空课，拒绝残缺数据", async () => {
+  let calls = 0, logins = 0, count = 17, incomplete = false;
+  const { fetchChapterWorksForCourse: fetchCourse } = loadAppFunctions(
+    ["cxUrl", "chapterIndexUrl", "fetchWithFallback", "isLoginRedirect", "fetchWithLoginRetry",
+      "isAuthFailure", "parseChapterWork", "fetchChapterWorksForCourse"],
+    {
+      log() {},
+      ensureLoggedIn: async () => { logins++; },
+      cxFetch: async url => {
+        const params = new URL(url).searchParams;
+        assert.equal(params.get("cpi"), "30");
+        assert.equal(params.get("status"), "0");
+        assert.equal(params.get("pEnc"), "");
+        if (++calls === 1) return { ok: false, status: 401, text: async () => "用户登录" };
+        const page = Number(params.get("page"));
+        const pageInfo = { totalPage: Math.ceil(count / 16), totalResult: count, currentPageNo: count ? page : 0 };
+        const results = count ? [{ identif: 1 }] : [];
+        for (let n = (page - 1) * 16; n < Math.min(page * 16, count); n++) {
+          if (!incomplete || page === 1) results.push({ ...chapterRow, workId: n });
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ status: true, data: { pageInfo, results } }) };
+      }
+    },
+    'const CHAPTER_BASE = "https://stat2-ans.chaoxing.com/stat2/chapter-exam/s/";'
+  );
+  assert.equal((await fetchCourse(chapterCourse)).length, 17);
+  assert.equal(calls, 3);
+  assert.equal(logins, 1);
+  incomplete = true;
+  await assert.rejects(fetchCourse(chapterCourse), /数量/);
+  count = 0;
+  assert.equal((await fetchCourse(chapterCourse)).length, 0);
+  await assert.rejects(fetchCourse({}), /学生标识/);
+});
+
+test("章节跳转保留网页参数，已关闭或缺少跳转信息时打开本课统计页", async () => {
+  let opened, reads = 0;
+  const { chapterTransferUrl, openChapterWork } = loadAppFunctions(
+    ["cxUrl", "chapterIndexUrl", "chapterTransferUrl", "openChapterWork"],
+    {
+      openTab: url => { opened = new URL(url); },
+      cxFetch: async () => { reads++; return { ok: false }; }
+    },
+    'const CHAPTER_BASE = "https://stat2-ans.chaoxing.com/stat2/chapter-exam/s/";'
+  );
+  const item = { ...chapterCourse, chapterId: "11" };
+  const transfer = new URL(chapterTransferUrl(item, "a+&", "b="));
+  assert.equal(transfer.pathname, "/mycourse/transfer");
+  const refer = new URL(transfer.searchParams.get("refer"));
+  assert.equal(refer.pathname, "/mycourse/studentstudy");
+  assert.equal(refer.searchParams.get("chapterId"), "11");
+  assert.equal(refer.searchParams.get("enc"), "a+&");
+  assert.equal(refer.searchParams.get("openc"), "b=");
+  await openChapterWork({ ...item, expired: true });
+  assert.equal(reads, 0);
+  assert.equal(opened.pathname, "/stat2/chapter-exam/s/index");
+  await openChapterWork(item);
+  assert.equal(reads, 1);
+  assert.equal(opened.searchParams.get("cpi"), "30");
+});
+
+test("按需加载章节和已隐藏类型，整批失败时不返回残缺章节列表", async () => {
+  const hidden = new Set(["exam"]);
+  const { tabKinds, buildAllChapterWorks } = loadAppFunctions(
+    ["tabKinds", "buildAllChapterWorks", "mapTaskStatuses", "isNeedLogin"],
+    {
+      KINDS: ["work", "chapter", "exam", "task"],
+      hiddenStore: { size: kind => Number(hidden.has(kind)) },
+      log() {},
+      fetchChapterWorksForCourse: async c => {
+        if (!c.cpi) throw new Error("缺少学生标识");
+        return [c.courseId];
+      }
+    }
+  );
+  assert.deepEqual(Array.from(tabKinds("work")), ["work"]);
+  assert.deepEqual(Array.from(tabKinds("chapter")), ["chapter"]);
+  assert.deepEqual(Array.from(tabKinds("hidden")), ["exam"]);
+  hidden.add("chapter");
+  assert.deepEqual(Array.from(tabKinds("hidden")), ["chapter", "exam"]);
+  const items = await buildAllChapterWorks([chapterCourse, { ...chapterCourse, courseId: "11" }]);
+  assert.deepEqual(Array.from(items), ["10", "11"]);
+  await assert.rejects(buildAllChapterWorks([chapterCourse, {}]), /读取不完整/);
 });
 
 test("逐课任务列表认证失败后自动登录并重试原请求", async () => {
